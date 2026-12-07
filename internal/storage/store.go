@@ -12,14 +12,17 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	gormsqlite "gorm.io/driver/sqlite"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
-	_ "modernc.org/sqlite"
+	sqlite "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 //go:embed migrations/001_phase1.sql
@@ -84,6 +87,28 @@ var ErrClosed = errors.New("store closed")
 const ApplicationID = 0x50545841
 const SchemaVersion = 21
 
+const (
+	defaultBusyTimeoutMS = 5000
+
+	DefaultHighWriteTimeout = 5 * time.Second
+	DefaultLowWriteTimeout  = 15 * time.Second
+
+	SlowWriteWaitThreshold = 100 * time.Millisecond
+	SlowWriteTxThreshold   = 200 * time.Millisecond
+)
+
+const (
+	ErrClassSQLiteBusy       = "sqlite_busy"
+	ErrClassDeadlineExceeded = "deadline_exceeded"
+	ErrClassCanceled         = "canceled"
+	ErrClassDiskFull         = "disk_full"
+	ErrClassIOError          = "io_error"
+	ErrClassConstraint       = "constraint"
+	ErrClassCorrupt          = "corrupt"
+	ErrClassClosed           = "closed"
+	ErrClassOther            = "other"
+)
+
 type Priority int
 
 const (
@@ -91,27 +116,63 @@ const (
 	Low
 )
 
+func (p Priority) String() string {
+	switch p {
+	case High:
+		return "high"
+	case Low:
+		return "low"
+	default:
+		return "unknown"
+	}
+}
+
+func defaultWriteTimeout(priority Priority) time.Duration {
+	if priority == Low {
+		return DefaultLowWriteTimeout
+	}
+	return DefaultHighWriteTimeout
+}
+
+// SlowWriteEvent contains sanitized queue and transaction timing metrics for a slow write.
+type SlowWriteEvent struct {
+	Priority   Priority
+	QueueDepth int
+	WaitMS     int64
+	TxMS       int64
+	ErrClass   string
+}
+
 type writeRequest struct {
 	ctx           context.Context
+	priority      Priority
+	timeout       time.Duration
+	enqueuedAt    time.Time
+	queueDepth    int
 	fn            func(*gorm.DB) error
 	done          chan error
 	noTransaction bool
 }
 
 type Store struct {
-	Read          *gorm.DB
-	writer        *gorm.DB
-	readSQL       *sql.DB
-	writeSQL      *sql.DB
-	path          string
-	version       string
-	high          chan writeRequest
-	low           chan writeRequest
-	stop          chan struct{}
-	closed        atomic.Bool
-	wg            sync.WaitGroup
-	maintenanceMu sync.RWMutex
-	maintenance   Maintenance
+	Read             *gorm.DB
+	writer           *gorm.DB
+	readSQL          *sql.DB
+	writeSQL         *sql.DB
+	path             string
+	version          string
+	high             chan writeRequest
+	low              chan writeRequest
+	stop             chan struct{}
+	closed           atomic.Bool
+	wg               sync.WaitGroup
+	maintenanceMu    sync.RWMutex
+	maintenance      Maintenance
+	backupStepPages  int
+	backupStepPause  time.Duration
+	maintainInterval time.Duration
+	observerMu       sync.RWMutex
+	slowWriteFn      func(SlowWriteEvent)
 }
 
 func NewID() string {
@@ -144,7 +205,16 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{writeSQL: wsql, path: abs, high: make(chan writeRequest, 128), low: make(chan writeRequest, 128), stop: make(chan struct{})}
+	s := &Store{
+		writeSQL:         wsql,
+		path:             abs,
+		high:             make(chan writeRequest, 128),
+		low:              make(chan writeRequest, 128),
+		stop:             make(chan struct{}),
+		backupStepPages:  DefaultBackupStepPages,
+		backupStepPause:  DefaultBackupStepPause,
+		maintainInterval: defaultMaintenanceInterval,
+	}
 	success := false
 	defer func() {
 		if !success {
@@ -189,7 +259,7 @@ func openSQL(path string, readOnly bool) (*sql.DB, error) {
 	u := url.URL{Scheme: "file", Path: path}
 	q := url.Values{}
 	q.Add("_pragma", "foreign_keys(1)")
-	q.Add("_pragma", "busy_timeout(1000)")
+	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", defaultBusyTimeoutMS))
 	if readOnly {
 		q.Set("mode", "ro")
 	} else {
@@ -404,15 +474,44 @@ func (s *Store) Close() error {
 	return errors.Join(readErr, checkpointErr, s.writeSQL.Close())
 }
 
-func (s *Store) Write(ctx context.Context, priority Priority, fn func(*gorm.DB) error) error {
-	return s.write(ctx, priority, fn, false)
+func (s *Store) SetSlowWriteObserver(fn func(SlowWriteEvent)) {
+	s.observerMu.Lock()
+	s.slowWriteFn = fn
+	s.observerMu.Unlock()
 }
 
-func (s *Store) write(ctx context.Context, priority Priority, fn func(*gorm.DB) error, noTransaction bool) error {
+func (s *Store) QueueDepth() int {
+	return len(s.high) + len(s.low)
+}
+
+func (s *Store) Write(ctx context.Context, priority Priority, fn func(*gorm.DB) error) error {
+	return s.write(ctx, priority, 0, fn, false)
+}
+
+func (s *Store) WriteWithTimeout(ctx context.Context, priority Priority, timeout time.Duration, fn func(*gorm.DB) error) error {
+	return s.write(ctx, priority, timeout, fn, false)
+}
+
+func (s *Store) write(ctx context.Context, priority Priority, timeout time.Duration, fn func(*gorm.DB) error, noTransaction bool) error {
 	if s.closed.Load() {
 		return ErrClosed
 	}
-	req := writeRequest{ctx: ctx, fn: fn, done: make(chan error, 1), noTransaction: noTransaction}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if timeout <= 0 {
+		timeout = defaultWriteTimeout(priority)
+	}
+	req := writeRequest{
+		ctx:           ctx,
+		priority:      priority,
+		timeout:       timeout,
+		enqueuedAt:    time.Now(),
+		queueDepth:    len(s.high) + len(s.low) + 1,
+		fn:            fn,
+		done:          make(chan error, 1),
+		noTransaction: noTransaction,
+	}
 	queue := s.high
 	if priority == Low {
 		queue = s.low
@@ -450,7 +549,14 @@ func (s *Store) writeLoop() {
 			case req = <-s.low:
 			}
 		}
-		ctx, cancel := context.WithTimeout(req.ctx, time.Second)
+		started := time.Now()
+		waitMS := started.Sub(req.enqueuedAt).Milliseconds()
+		depth := max(req.queueDepth, len(s.high)+len(s.low)+1)
+		timeout := req.timeout
+		if timeout <= 0 {
+			timeout = defaultWriteTimeout(req.priority)
+		}
+		ctx, cancel := context.WithTimeout(req.ctx, timeout)
 		err := ctx.Err()
 		if err == nil {
 			if req.noTransaction {
@@ -460,6 +566,113 @@ func (s *Store) writeLoop() {
 			}
 		}
 		cancel()
+		txMS := time.Since(started).Milliseconds()
+		if waitMS > SlowWriteWaitThreshold.Milliseconds() || txMS > SlowWriteTxThreshold.Milliseconds() {
+			s.observerMu.RLock()
+			observer := s.slowWriteFn
+			s.observerMu.RUnlock()
+			if observer != nil {
+				observer(SlowWriteEvent{
+					Priority:   req.priority,
+					QueueDepth: depth,
+					WaitMS:     waitMS,
+					TxMS:       txMS,
+					ErrClass:   ClassifyError(err),
+				})
+			}
+		}
 		req.done <- err
+	}
+}
+
+// ClassifyError maps storage and SQLite errors to a closed, sanitized category.
+func ClassifyError(err error) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, ErrClosed) || errors.Is(err, sql.ErrConnDone) {
+		return ErrClassClosed
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return ErrClassDeadlineExceeded
+	}
+	if errors.Is(err, context.Canceled) {
+		return ErrClassCanceled
+	}
+	if errors.Is(err, errBackupIntegrity) || errors.Is(err, errBackupForeignKey) || errors.Is(err, errBackupSchema) {
+		return ErrClassCorrupt
+	}
+	var sqliteErr *sqlite.Error
+	if errors.As(err, &sqliteErr) {
+		switch sqliteErr.Code() & 0xff {
+		case sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED:
+			return ErrClassSQLiteBusy
+		case sqlite3.SQLITE_FULL:
+			return ErrClassDiskFull
+		case sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY, sqlite3.SQLITE_PROTOCOL:
+			return ErrClassIOError
+		case sqlite3.SQLITE_CONSTRAINT:
+			return ErrClassConstraint
+		case sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB:
+			return ErrClassCorrupt
+		}
+	}
+	if errors.Is(err, syscall.ENOSPC) {
+		return ErrClassDiskFull
+	}
+	if errors.Is(err, syscall.EIO) || errors.Is(err, syscall.EROFS) || errors.Is(err, syscall.EACCES) || errors.Is(err, os.ErrPermission) {
+		return ErrClassIOError
+	}
+	if errors.Is(err, gorm.ErrDuplicatedKey) || errors.Is(err, gorm.ErrForeignKeyViolated) || errors.Is(err, gorm.ErrCheckConstraintViolated) {
+		return ErrClassConstraint
+	}
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "database is locked"),
+		strings.Contains(lower, "database table is locked"),
+		strings.Contains(lower, "sqlite_busy"),
+		strings.Contains(lower, "sqlite_locked"):
+		return ErrClassSQLiteBusy
+	case strings.Contains(lower, "deadline exceeded"):
+		return ErrClassDeadlineExceeded
+	case strings.Contains(lower, "context canceled"):
+		return ErrClassCanceled
+	case strings.Contains(lower, "database or disk is full"),
+		strings.Contains(lower, "disk full"),
+		strings.Contains(lower, "no space left on device"),
+		strings.Contains(lower, "sqlite_full"):
+		return ErrClassDiskFull
+	case strings.Contains(lower, "disk i/o error"),
+		strings.Contains(lower, "sqlite_ioerr"),
+		strings.Contains(lower, "input/output error"),
+		strings.Contains(lower, "permission denied"),
+		strings.Contains(lower, "read-only file system"):
+		return ErrClassIOError
+	case strings.Contains(lower, "constraint failed"),
+		strings.Contains(lower, "sqlite_constraint"):
+		return ErrClassConstraint
+	case strings.Contains(lower, "database disk image is malformed"),
+		strings.Contains(lower, "file is not a database"),
+		strings.Contains(lower, "sqlite_corrupt"),
+		strings.Contains(lower, "sqlite_notadb"),
+		strings.Contains(lower, "integrity check failed"),
+		strings.Contains(lower, "foreign key check failed"):
+		return ErrClassCorrupt
+	case strings.Contains(lower, "database is closed"),
+		strings.Contains(lower, "store closed"):
+		return ErrClassClosed
+	default:
+		return ErrClassOther
+	}
+}
+
+// IsTransientError reports whether err is a temporary lock or timeout failure
+// that callers may retry with backoff instead of treating as a fatal storage failure.
+func IsTransientError(err error) bool {
+	switch ClassifyError(err) {
+	case ErrClassSQLiteBusy, ErrClassDeadlineExceeded:
+		return true
+	default:
+		return false
 	}
 }

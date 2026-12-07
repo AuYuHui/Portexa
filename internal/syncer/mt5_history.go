@@ -4,7 +4,6 @@ import (
 	"context"
 	"log/slog"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/shopspring/decimal"
@@ -18,18 +17,67 @@ func (e *Engine) readMT5Deals(ctx context.Context, target endpointAttempt, windo
 		"setup_budget_ms", target.setupTimeout.Milliseconds())
 	result, err := e.fetchMT5History(ctx, *target.MT5, window, mt5.HistoryOptions{
 		SetupTimeout: target.setupTimeout,
-		OnPhase: func(phase mt5.HistoryPhase, duration time.Duration, err error) {
-			if err != nil {
-				failure := classifyMT5(err)
-				logger.Log(ctx, slog.LevelInfo, "mt5_history_phase", "phase", string(phase), "duration_ms", duration.Milliseconds(),
-					"state", "failed", "code", failure.Code)
+		OnPhaseEvent: func(ev mt5.HistoryPhaseEvent) {
+			if target.telemetry != nil {
+				target.telemetry.recordMT5HistoryPhase(ev)
+			}
+			if e.phaseObserver != nil {
+				e.phaseObserver(PhaseEvent{
+					Protocol:     "mt5",
+					AccountID:    target.accountID,
+					EndpointSlot: target.slot,
+					Phase:        string(ev.Phase),
+					Duration:     ev.Duration,
+					PayloadBytes: ev.PayloadBytes,
+					NetErrClass:  string(ev.NetErrClass),
+					Detail:       ev.Detail,
+				})
+			}
+			if ev.Err != nil {
+				failure := classifyMT5(ev.Err)
+				netClass := string(ev.NetErrClass)
+				if netClass == "" {
+					netClass = e.netErrClassForProtocol("mt5", ev.Err)
+				}
+				detail := ev.Detail
+				if detail == "" {
+					detail = mt5.ErrorDetail(ev.Err)
+				}
+				attrs := []any{
+					"phase", string(ev.Phase),
+					"duration_ms", ev.Duration.Milliseconds(),
+					"state", "failed",
+					"code", failure.Code,
+				}
+				if ev.PayloadBytes > 0 {
+					attrs = append(attrs, "payload_bytes", ev.PayloadBytes)
+				}
+				if netClass != "" {
+					attrs = append(attrs, "net_err_class", netClass)
+				}
+				if detail != "" {
+					attrs = append(attrs, "detail", detail)
+				}
+				logger.Log(ctx, slog.LevelInfo, "mt5_history_phase", attrs...)
 				return
 			}
-			logger.Info("mt5_history_phase", "phase", string(phase), "duration_ms", duration.Milliseconds(), "state", "succeeded")
+			attrs := []any{
+				"phase", string(ev.Phase),
+				"duration_ms", ev.Duration.Milliseconds(),
+				"state", "succeeded",
+			}
+			if ev.PayloadBytes > 0 {
+				attrs = append(attrs, "payload_bytes", ev.PayloadBytes)
+			}
+			if ev.DealsCount > 0 {
+				attrs = append(attrs, "deals_count", ev.DealsCount)
+			}
+			logger.Info("mt5_history_phase", attrs...)
 		},
 	})
 	target.MT5.Password = ""
 	if err != nil {
+		target.telemetry.recordError(e.netErrClassForProtocol("mt5", err), mt5.ErrorDetail(err))
 		return nil, err
 	}
 	if err := ctx.Err(); err != nil {

@@ -111,3 +111,20 @@ func NextSnapshotAt(id string, finished time.Time, interval time.Duration) time.
 func snapshotStaleAfter(settings storage.CollectionSettings) time.Duration {
 	return max(3*time.Minute, 3*time.Duration(settings.SnapshotIntervalSeconds)*time.Second)
 }
+
+// DefaultLiveCadence is the default real-time sampling cadence while an account
+// has active stream subscribers and is not in market rest.
+const DefaultLiveCadence = 2500 * time.Millisecond
+
+// LiveCadence returns the desired real-time cadence for a watched account.
+// It returns 0 when the account is disabled or in market rest so the engine
+// falls back to regular scheduled collection.
+func LiveCadence(syncEnabled, marketRest bool, custom time.Duration) time.Duration {
+	if !syncEnabled || marketRest {
+		return 0
+	}
+	if custom > 0 {
+		return custom
+	}
+	return DefaultLiveCadence
+}

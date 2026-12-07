@@ -3,7 +3,6 @@ package accounts
 import (
 	"context"
 	"errors"
-	"sort"
 	"time"
 
 	"github.com/shopspring/decimal"
@@ -31,6 +30,13 @@ type LivePositions struct {
 	FilteredNetProfit *decimal.Decimal `json:"filtered_net_profit"`
 	Symbols           []string         `json:"symbols"`
 	Items             []PositionView   `json:"items"`
+	Balance           *decimal.Decimal `json:"balance"`
+	Credit            *decimal.Decimal `json:"credit"`
+	Equity            *decimal.Decimal `json:"equity"`
+	Margin            *decimal.Decimal `json:"margin"`
+	StreamMode        string           `json:"stream_mode,omitempty"`
+	CadenceMS         int64            `json:"cadence_ms,omitempty"`
+	Persisted         bool             `json:"persisted"`
 }
 
 func (s *Service) LivePositions(ctx context.Context, id string, filter PositionFilter, watching bool) (LivePositions, error) {
@@ -45,7 +51,26 @@ func (s *Service) LivePositions(ctx context.Context, id string, filter PositionF
 	account := detail.Account
 	view := LivePositions{AccountID: account.ID, Protocol: account.Protocol, SyncEnabled: account.SyncEnabled,
 		SyncState: account.SyncState, Stale: account.Stale, MarketRest: account.MarketRest,
-		Items: []PositionView{}, Symbols: []string{}}
+		Items: []PositionView{}, Symbols: []string{},
+		StreamMode: DeriveStreamMode(account.SyncEnabled, account.MarketRest, account.SyncState == "failed"),
+		Persisted:  true}
+	if mem, ok := s.LiveHub().Latest(account.ID); ok && mem.HasSnapshot && mem.ConfigVersion == account.ConfigVersion {
+		if account.Snapshot == nil || mem.ObservedToMS >= account.Snapshot.ObservedToMS {
+			mem.SyncEnabled = account.SyncEnabled
+			mem.MarketRest = account.MarketRest
+			projected := ProjectLivePositions(mem, filter, s.Now())
+			if watching && account.Snapshot != nil {
+				queued, err := s.scheduleWatchedSnapshot(ctx, account)
+				if err != nil {
+					return LivePositions{}, err
+				}
+				if queued {
+					projected.SyncState = "queued"
+				}
+			}
+			return projected, nil
+		}
+	}
 	if account.Snapshot == nil {
 		return view, nil
 	}
@@ -62,35 +87,13 @@ func (s *Service) LivePositions(ctx context.Context, id string, filter PositionF
 	view.Currency = snapshot.NativeCurrency
 	view.ObservedToMS = &snapshot.ObservedToMS
 	view.FloatingNetProfit = &snapshot.FloatingNetProfit
-
-	total, subtotal := 0, decimal.Zero
-	symbols := make(map[string]bool)
-	for _, position := range detail.Positions {
-		if position.Command != 0 && position.Command != 1 {
-			continue
-		}
-		total++
-		symbols[position.Symbol] = true
-		if filter.Symbol != "" && filter.Symbol != position.Symbol ||
-			filter.Side == "buy" && position.Command != 0 || filter.Side == "sell" && position.Command != 1 ||
-			filter.LossOnly && !position.NetProfit.IsNegative() {
-			continue
-		}
-		subtotal = subtotal.Add(position.NetProfit)
-		view.Items = append(view.Items, position)
+	view.Balance = decimalPtr(snapshot.Balance)
+	view.Credit = decimalPtr(snapshot.Credit)
+	view.Equity = decimalPtr(snapshot.Equity)
+	if snapshot.Margin != nil {
+		view.Margin = decimalPtr(*snapshot.Margin)
 	}
-	view.TotalCount, view.FilteredNetProfit = &total, &subtotal
-	for symbol := range symbols {
-		view.Symbols = append(view.Symbols, symbol)
-	}
-	sort.Strings(view.Symbols)
-	sort.Slice(view.Items, func(i, j int) bool {
-		a, b := view.Items[i], view.Items[j]
-		if cmp := a.NetProfit.Cmp(b.NetProfit); cmp != 0 {
-			return cmp < 0
-		}
-		return a.Ticket < b.Ticket
-	})
+	applyPositionFilter(&view, detail.Positions, filter)
 	return view, nil
 }
 

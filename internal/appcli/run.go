@@ -171,7 +171,14 @@ func Run(ctx context.Context, args []string) (result error) {
 			logger.Warn("credential_key_unavailable")
 		}
 		service := accounts.New(store, key, nil)
-		engine := syncer.New(service, nil, syncer.Options{Logger: logs.Logger})
+		engine := syncer.New(service, nil, syncer.Options{
+			Logger: logs.Logger,
+			StorageErrors: &syncer.StorageErrorClassifier{
+				Classify:    storage.ClassifyError,
+				IsTransient: storage.IsTransientError,
+			},
+			WALBytesProvider: syncer.FileWALBytes(dbPath),
+		})
 		handler, err := httpapi.New(authService, service, engine, httpapi.Config{Origin: *origin, DevelopmentHTTP: *dev, Static: os.DirFS(*webDir), Logger: logs.Logger})
 		if err != nil {
 			return err
@@ -236,6 +243,18 @@ func serve(parent context.Context, address string, handler http.Handler, store *
 	if err != nil {
 		return err
 	}
+	store.SetSlowWriteObserver(func(event storage.SlowWriteEvent) {
+		attrs := []any{
+			"priority", event.Priority.String(),
+			"queue_depth", event.QueueDepth,
+			"wait_ms", event.WaitMS,
+			"tx_ms", event.TxMS,
+		}
+		if event.ErrClass != "" {
+			attrs = append(attrs, "err_class", event.ErrClass)
+		}
+		logger.Warn("slow_db_write", attrs...)
+	})
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	defer cancel()
@@ -244,9 +263,12 @@ func serve(parent context.Context, address string, handler http.Handler, store *
 	go func() { defer wg.Done(); errorsCh <- engine.Run(ctx) }()
 	go func() {
 		defer wg.Done()
-		store.Maintain(ctx, backupDir, func(error) {
+		store.MaintainWithReport(ctx, backupDir, func(err storage.MaintenanceError) {
 			fmt.Fprintln(os.Stderr, "数据库维护未完成，请检查空间和备份目录。")
-			logger.Error("database_maintenance_failed")
+			logger.Error("database_maintenance_failed",
+				"task", err.Task,
+				"err_class", err.ErrClass,
+				"duration_ms", err.DurationMS)
 		})
 	}()
 	go func() { errorsCh <- server.Serve(listener) }()
@@ -264,7 +286,7 @@ func serve(parent context.Context, address string, handler http.Handler, store *
 	defer shutdownCancel()
 	result := errors.Join(err, server.Shutdown(shutdownCtx))
 	if result != nil {
-		logger.Error("server_stopped", "reason", "failure")
+		logger.Error("server_stopped", "reason", "failure", "err_class", storage.ClassifyError(result))
 	} else {
 		logger.Info("server_stopped", "reason", "shutdown")
 	}
@@ -275,6 +297,26 @@ type serverErrorWriter struct{ logger *slog.Logger }
 
 func (w serverErrorWriter) Write(p []byte) (int, error) {
 	// net/http diagnostics can contain client addresses and arbitrary panic data.
-	w.logger.Error("http_server_error")
+	w.logger.Error("http_server_error", "reason", classifyHTTPServerError(string(p)))
 	return len(p), nil
+}
+
+func classifyHTTPServerError(msg string) string {
+	lower := strings.ToLower(msg)
+	switch {
+	case strings.Contains(lower, "panic"):
+		return "panic"
+	case strings.Contains(lower, "tls handshake"):
+		return "tls_handshake"
+	case strings.Contains(lower, "timeout"):
+		return "timeout"
+	case strings.Contains(lower, "connection reset"), strings.Contains(lower, "broken pipe"):
+		return "conn_reset"
+	case strings.Contains(lower, "eof"):
+		return "eof"
+	case strings.Contains(lower, "malformed"), strings.Contains(lower, "invalid"):
+		return "bad_request"
+	default:
+		return "other"
+	}
 }

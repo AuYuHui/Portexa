@@ -1,8 +1,10 @@
 package accounts
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"slices"
@@ -100,4 +102,45 @@ func (s *Service) collectionEndpoints(tx *gorm.DB, account storage.Account) ([]s
 		return nil, unavailable
 	}
 	return available, nil
+}
+
+// EndpointSlot returns a redacted slot name ("primary", "backup_1", "backup_2", "other")
+// for structured logs without exposing endpoint IDs, IP addresses, or ports.
+func EndpointSlot(account storage.Account, endpointID string) string {
+	if endpointID == "" {
+		return "unknown"
+	}
+	if endpointID == account.PinnedEndpointID {
+		return "primary"
+	}
+	for i, id := range backupIDs(account) {
+		if id == endpointID {
+			return fmt.Sprintf("backup_%d", i+1)
+		}
+	}
+	return "other"
+}
+
+// PrepareCollectionTarget validates the live account configuration and endpoint
+// approval on a read-only connection and returns a fresh credential capability
+// without mutating database state. Used by hedged and in-memory live requests.
+func (s *Service) PrepareCollectionTarget(ctx context.Context, previous storage.Account, endpointID string) (CollectionTarget, error) {
+	var target CollectionTarget
+	err := s.Store.Read.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var current storage.Account
+		if err := tx.First(&current, "id = ?", previous.ID).Error; err != nil {
+			return err
+		}
+		if !current.SyncEnabled || current.RemovedAtMS != nil || current.ConfigVersion != previous.ConfigVersion ||
+			(endpointID != current.PinnedEndpointID && !slices.Contains(backupIDs(current), endpointID)) {
+			return storage.ErrConflict
+		}
+		endpoint, err := s.validEndpoint(tx, endpointID, current.ServerID)
+		if err != nil {
+			return err
+		}
+		target, err = s.targetConfig(tx, current, endpoint)
+		return err
+	})
+	return target, err
 }

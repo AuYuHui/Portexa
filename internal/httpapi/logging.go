@@ -1,6 +1,8 @@
 package httpapi
 
 import (
+	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"time"
@@ -36,7 +38,11 @@ func (w *responseLog) Write(p []byte) (int, error) {
 func (s *Server) logRequest(r *http.Request, w *responseLog, started time.Time) {
 	status := w.status
 	if status == 0 {
-		status = http.StatusOK
+		if errors.Is(r.Context().Err(), context.Canceled) {
+			status = StatusClientClosedRequest
+		} else {
+			status = http.StatusOK
+		}
 	}
 	method := r.Method
 	switch method {
@@ -51,12 +57,12 @@ func (s *Server) logRequest(r *http.Request, w *responseLog, started time.Time) 
 	level := slog.LevelInfo
 	if status >= 500 {
 		level = slog.LevelError
-	} else if status >= 400 {
+	} else if status >= 400 && status != StatusClientClosedRequest {
 		level = slog.LevelWarn
 	}
 	// Route patterns contain placeholders, never account IDs, query parameters,
 	// cookies, request bodies, client addresses, or upstream connection details.
-	s.config.Logger.Log(r.Context(), level, "http_request", "component", "http",
+	s.config.Logger.Log(context.WithoutCancel(r.Context()), level, "http_request", "component", "http",
 		"method", method, "route", route, "status", status, "bytes", w.bytes,
 		"duration_ms", time.Since(started).Milliseconds())
 }

@@ -27,11 +27,12 @@ type Scheduler interface {
 }
 
 type Config struct {
-	Origin          string
-	DevelopmentHTTP bool
-	Static          fs.FS
-	Logger          *slog.Logger
-	Directory       *discovery.Catalog
+	Origin                  string
+	DevelopmentHTTP         bool
+	Static                  fs.FS
+	Logger                  *slog.Logger
+	Directory               *discovery.Catalog
+	StreamHeartbeatInterval time.Duration
 }
 
 type Server struct {
@@ -143,6 +144,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/accounts/{id}/funds", s.protected(s.funds))
 	s.mux.HandleFunc("GET /api/accounts/{id}/positions", s.protected(s.livePositions))
 	s.mux.HandleFunc("POST /api/accounts/{id}/positions", s.protected(s.livePositions))
+	s.mux.HandleFunc("GET /api/accounts/{id}/stream", s.protected(s.livePositionsStream))
 	s.mux.HandleFunc("GET /api/accounts/{id}/deals", s.protected(s.deals))
 	s.mux.HandleFunc("GET /api/accounts/{id}/order-history", s.protected(s.orderHistory))
 	s.mux.HandleFunc("PUT /api/accounts/{id}/funds/{ticket}/classification", s.protected(s.classifyFund))

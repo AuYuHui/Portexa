@@ -10,6 +10,8 @@ import (
 	"portexa/internal/accounts"
 )
 
+const StatusClientClosedRequest = 499
+
 func trendInput(r *http.Request, portfolio bool) (accounts.TrendRequest, error) {
 	query := r.URL.Query()
 	input := accounts.TrendRequest{Unit: "native"}
@@ -50,7 +52,11 @@ func (s *Server) assetTrend(w http.ResponseWriter, r *http.Request) {
 	} else {
 		result, err = s.accounts.AccountTrend(ctx, r.PathValue("id"), input)
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) || (err != nil && errors.Is(r.Context().Err(), context.Canceled) && !errors.Is(err, context.DeadlineExceeded)) {
+		writeJSON(w, StatusClientClosedRequest, map[string]string{"error": "走势查询已取消"})
+		return
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "走势查询超时，请稍后重试"})
 		return
 	}

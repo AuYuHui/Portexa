@@ -16,9 +16,101 @@ import (
 	sqlite "modernc.org/sqlite"
 )
 
+const (
+	DefaultBackupStepPages     = 128
+	DefaultBackupStepPause     = 10 * time.Millisecond
+	defaultMaintenanceInterval = 5 * time.Minute
+
+	MaintenanceTaskBackup       = "backup"
+	MaintenanceTaskValidate     = "validate"
+	MaintenanceTaskCheckpoint   = "checkpoint"
+	MaintenanceTaskSessionPrune = "session_prune"
+)
+
+var (
+	errBackupSchema     = errors.New("backup schema is not supported")
+	errBackupIntegrity  = errors.New("backup integrity check failed")
+	errBackupForeignKey = errors.New("backup foreign key check failed")
+)
+
+// BackupOptions controls online backup stepping and yield pacing.
+type BackupOptions struct {
+	StepPages int
+	StepPause time.Duration
+}
+
+// MaintenanceError carries sanitized diagnostics for a failed maintenance task.
+type MaintenanceError struct {
+	Task       string
+	ErrClass   string
+	DurationMS int64
+	Err        error
+}
+
+func (e MaintenanceError) Error() string {
+	task := e.Task
+	if task == "" {
+		task = "unknown"
+	}
+	class := e.ErrClass
+	if class == "" {
+		class = ErrClassOther
+	}
+	return fmt.Sprintf("maintenance %s failed: %s", task, class)
+}
+
+func (e MaintenanceError) Unwrap() error {
+	return e.Err
+}
+
+type backupStageError struct {
+	task string
+	err  error
+}
+
+func (e *backupStageError) Error() string { return e.err.Error() }
+func (e *backupStageError) Unwrap() error { return e.err }
+
+func (s *Store) SetBackupOptions(opts BackupOptions) {
+	s.maintenanceMu.Lock()
+	if opts.StepPages > 0 {
+		s.backupStepPages = opts.StepPages
+	}
+	if opts.StepPause != 0 {
+		s.backupStepPause = opts.StepPause
+	}
+	s.maintenanceMu.Unlock()
+}
+
+func (s *Store) SetMaintenanceInterval(interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	s.maintenanceMu.Lock()
+	s.maintainInterval = interval
+	s.maintenanceMu.Unlock()
+}
+
 // Backup uses SQLite's online API, so committed WAL contents are included.
 // The destination is new, verified, and atomically published. Keys are separate.
 func (s *Store) Backup(ctx context.Context, destination string) error {
+	s.maintenanceMu.RLock()
+	opts := BackupOptions{StepPages: s.backupStepPages, StepPause: s.backupStepPause}
+	s.maintenanceMu.RUnlock()
+	return s.BackupWithOptions(ctx, destination, opts)
+}
+
+func (s *Store) BackupWithOptions(ctx context.Context, destination string, opts BackupOptions) error {
+	stepPages := opts.StepPages
+	if stepPages <= 0 {
+		stepPages = DefaultBackupStepPages
+	}
+	stepPause := opts.StepPause
+	if stepPause == 0 {
+		stepPause = DefaultBackupStepPause
+	} else if stepPause < 0 {
+		stepPause = 0
+	}
 	abs, err := filepath.Abs(destination)
 	if err != nil {
 		return err
@@ -62,12 +154,21 @@ func (s *Store) Backup(ctx context.Context, destination string) error {
 			if err = ctx.Err(); err != nil {
 				return errors.Join(err, backup.Finish())
 			}
-			more, err := backup.Step(128)
+			more, err := backup.Step(int32(stepPages))
 			if err != nil {
 				return errors.Join(err, backup.Finish())
 			}
 			if !more {
 				return backup.Finish()
+			}
+			if stepPause > 0 {
+				timer := time.NewTimer(stepPause)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return errors.Join(ctx.Err(), backup.Finish())
+				case <-timer.C:
+				}
 			}
 		}
 	})
@@ -75,7 +176,7 @@ func (s *Store) Backup(ctx context.Context, destination string) error {
 		return err
 	}
 	if err = ValidateDatabase(ctx, tmpPath); err != nil {
-		return err
+		return &backupStageError{task: MaintenanceTaskValidate, err: err}
 	}
 	file, err := os.OpenFile(tmpPath, os.O_RDWR, 0600)
 	if err != nil {
@@ -106,14 +207,14 @@ func ValidateDatabase(ctx context.Context, path string) error {
 		return err
 	}
 	if application != ApplicationID || version < 1 || version > SchemaVersion {
-		return errors.New("backup schema is not supported")
+		return errBackupSchema
 	}
 	var integrity string
 	if err = db.QueryRowContext(ctx, "PRAGMA integrity_check").Scan(&integrity); err != nil {
 		return err
 	}
 	if integrity != "ok" {
-		return errors.New("backup integrity check failed")
+		return errBackupIntegrity
 	}
 	rows, err := db.QueryContext(ctx, "PRAGMA foreign_key_check")
 	if err != nil {
@@ -121,7 +222,7 @@ func ValidateDatabase(ctx context.Context, path string) error {
 	}
 	defer rows.Close()
 	if rows.Next() {
-		return errors.New("backup foreign key check failed")
+		return errBackupForeignKey
 	}
 	return rows.Err()
 }
@@ -237,7 +338,7 @@ func syncDirectory(path string) error {
 }
 
 func (s *Store) Checkpoint(ctx context.Context) error {
-	return s.write(ctx, Low, func(db *gorm.DB) error {
+	return s.write(ctx, Low, 0, func(db *gorm.DB) error {
 		var busy, total, checkpointed int
 		err := db.Raw("PRAGMA wal_checkpoint(PASSIVE)").Row().Scan(&busy, &total, &checkpointed)
 		s.maintenanceMu.Lock()
@@ -272,15 +373,33 @@ func (s *Store) Maintenance() Maintenance {
 
 // Maintain does not delete snapshots: archival verification precedes retention.
 func (s *Store) Maintain(ctx context.Context, backupDir string, report func(error)) {
-	ticker := time.NewTicker(5 * time.Minute)
+	s.MaintainWithReport(ctx, backupDir, func(err MaintenanceError) {
+		if report != nil {
+			report(err)
+		}
+	})
+}
+
+// MaintainWithReport runs periodic backup, checkpoint, and session pruning,
+// reporting sanitized task/error classification and duration on failure.
+func (s *Store) MaintainWithReport(ctx context.Context, backupDir string, report func(MaintenanceError)) {
+	s.maintenanceMu.RLock()
+	interval := s.maintainInterval
+	s.maintenanceMu.RUnlock()
+	if interval <= 0 {
+		interval = defaultMaintenanceInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	lastDay := ""
 	for {
 		day := time.Now().UTC().Format("2006-01-02")
 		if day != lastDay {
+			started := time.Now()
 			backupCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-			err := s.dailyBackup(backupCtx, backupDir, time.Now().UTC())
+			task, err := s.dailyBackup(backupCtx, backupDir, time.Now().UTC())
 			cancel()
+			durationMS := time.Since(started).Milliseconds()
 			s.maintenanceMu.Lock()
 			s.maintenance.BackupFailed = err != nil
 			if err == nil {
@@ -288,40 +407,67 @@ func (s *Store) Maintain(ctx context.Context, backupDir string, report func(erro
 				s.maintenance.LastBackupAtMS = time.Now().UnixMilli()
 			}
 			s.maintenanceMu.Unlock()
-			if err != nil && ctx.Err() == nil {
-				report(err)
+			if err != nil && ctx.Err() == nil && report != nil {
+				report(MaintenanceError{
+					Task:       task,
+					ErrClass:   ClassifyError(err),
+					DurationMS: durationMS,
+					Err:        err,
+				})
 			}
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := s.Checkpoint(ctx); err != nil && ctx.Err() == nil {
-				report(err)
+			started := time.Now()
+			if err := s.Checkpoint(ctx); err != nil && ctx.Err() == nil && report != nil {
+				report(MaintenanceError{
+					Task:       MaintenanceTaskCheckpoint,
+					ErrClass:   ClassifyError(err),
+					DurationMS: time.Since(started).Milliseconds(),
+					Err:        err,
+				})
 			}
-			_ = s.Write(ctx, Low, func(tx *gorm.DB) error {
-				before := time.Now().Add(-7 * 24 * time.Hour).UnixMilli()
-				return tx.Exec("DELETE FROM sessions WHERE token_sha256 IN (SELECT token_sha256 FROM sessions WHERE expires_at_ms < ? OR revoked_at_ms < ? LIMIT 1000)", before, before).Error
-			})
+			pruneStarted := time.Now()
+			if err := s.pruneSessions(ctx); err != nil && ctx.Err() == nil && report != nil {
+				report(MaintenanceError{
+					Task:       MaintenanceTaskSessionPrune,
+					ErrClass:   ClassifyError(err),
+					DurationMS: time.Since(pruneStarted).Milliseconds(),
+					Err:        err,
+				})
+			}
 		}
 	}
 }
 
-func (s *Store) dailyBackup(ctx context.Context, dir string, now time.Time) error {
+func (s *Store) pruneSessions(ctx context.Context) error {
+	return s.Write(ctx, Low, func(tx *gorm.DB) error {
+		before := time.Now().Add(-7 * 24 * time.Hour).UnixMilli()
+		return tx.Exec("DELETE FROM sessions WHERE token_sha256 IN (SELECT token_sha256 FROM sessions WHERE expires_at_ms < ? OR revoked_at_ms < ? LIMIT 1000)", before, before).Error
+	})
+}
+
+func (s *Store) dailyBackup(ctx context.Context, dir string, now time.Time) (string, error) {
 	year, week := now.ISOWeek()
 	for _, name := range []string{"portexa-day-" + now.Format("2006-01-02") + ".sqlite", fmt.Sprintf("portexa-week-%04d-W%02d.sqlite", year, week)} {
 		path := filepath.Join(dir, name)
 		if _, err := os.Stat(path); err == nil {
 			if err = ValidateDatabase(ctx, path); err != nil {
-				return err
+				return MaintenanceTaskValidate, err
 			}
 		} else if err = s.Backup(ctx, path); err != nil {
-			return err
+			var stageErr *backupStageError
+			if errors.As(err, &stageErr) {
+				return stageErr.task, err
+			}
+			return MaintenanceTaskBackup, err
 		}
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return err
+		return MaintenanceTaskBackup, err
 	}
 	known := regexp.MustCompile(`^portexa-(day-\d{4}-\d{2}-\d{2}|week-\d{4}-W\d{2})\.sqlite$`)
 	for _, kind := range []string{"day", "week"} {
@@ -338,9 +484,9 @@ func (s *Store) dailyBackup(ctx context.Context, dir string, now time.Time) erro
 		}
 		for _, name := range names[min(keep, len(names)):] {
 			if err := os.Remove(filepath.Join(dir, name)); err != nil {
-				return err
+				return MaintenanceTaskBackup, err
 			}
 		}
 	}
-	return nil
+	return MaintenanceTaskBackup, nil
 }

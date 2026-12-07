@@ -16,27 +16,35 @@ func (e *Engine) scheduleDaily(ctx context.Context) {
 	ids, err := e.accounts.DailyDue(ctx, time.Now().UnixMilli(), 200)
 	if err != nil {
 		if ctx.Err() == nil {
-			e.stopForStorageFailure()
+			e.handleStorageError("schedule_daily", err)
 		}
 		return
 	}
-	for _, id := range ids {
+	e.recordStorageSuccess()
+	now := time.Now()
+	for i, id := range ids {
 		if ctx.Err() != nil {
 			return
 		}
 		e.mu.Lock()
-		if e.active[id] != nil {
+		// Decoupled from e.liveActive[id]: live watch runs concurrently (<= 2 per account).
+		if e.snapshotActive[id] != nil || e.historyActive[id] != nil {
 			e.mu.Unlock()
 			continue
 		}
 		select {
 		case e.historySem <- struct{}{}:
 		default:
+			pending := len(ids) - i
 			e.mu.Unlock()
+			if e.metrics.allowSaturatedLog("history", now) {
+				e.logger.Warn("sync_worker_saturated", "channel", "history", "capacity", cap(e.historySem), "pending_count", pending)
+			}
 			return
 		}
-		jobCtx, cancel := context.WithTimeout(ctx, e.timeout)
-		e.active[id], e.historyActive[id] = cancel, true
+		jobCtx, cancel := context.WithTimeout(ctx, e.historyTimeout)
+		e.historyActive[id] = cancel
+		e.historyKind[id] = "daily"
 		e.wg.Add(1)
 		e.mu.Unlock()
 		go e.runDaily(jobCtx, id)
@@ -46,9 +54,13 @@ func (e *Engine) scheduleDaily(ctx context.Context) {
 func (e *Engine) runDaily(ctx context.Context, id string) {
 	defer func() {
 		e.mu.Lock()
-		e.active[id]()
-		delete(e.active, id)
-		delete(e.historyActive, id)
+		if cancel := e.historyActive[id]; cancel != nil {
+			cancel()
+			delete(e.historyActive, id)
+		}
+		delete(e.historyKind, id)
+		delete(e.historyRunID, id)
+		delete(e.historyProtocol, id)
 		delete(e.historyYielded, id)
 		e.mu.Unlock()
 		<-e.historySem
@@ -60,33 +72,48 @@ func (e *Engine) runDaily(ctx context.Context, id string) {
 			endCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			if err := e.accounts.DisableBrokenGate(endCtx, id, job.Account.ConfigVersion); err != nil && !errors.Is(err, storage.ErrNotFound) {
-				e.stopForStorageFailure()
+				e.handleStorageError("disable_broken_gate_daily", err)
 			}
 		} else if !errors.Is(err, accounts.ErrPaused) && !errors.Is(err, accounts.ErrServerTime) && !errors.Is(err, storage.ErrNotFound) && ctx.Err() == nil {
-			e.stopForStorageFailure()
+			e.handleStorageError("claim_daily", err)
 		}
 		return
 	}
+	e.recordStorageSuccess()
+	proto := "mt4"
+	if job.MT5Config != nil {
+		proto = "mt5"
+	}
+	e.mu.Lock()
+	e.historyRunID[id] = job.Run.ID
+	e.historyProtocol[id] = proto
+	e.mu.Unlock()
+
 	deadline := time.UnixMilli(job.Account.NextSyncAtMS).Add(-accounts.DailySnapshotGuard)
 	fetchCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	logger := e.logger.With("account_id", id, "run_id", job.Run.ID, "kind", "daily")
+	logger := e.logger.With("account_id", id, "run_id", job.Run.ID, "kind", "daily", "protocol", proto)
 	logger.Info("daily_sync_started")
 	var report storage.DailyReport
 	var result mt4.Result
 	var orders []storage.HistoryOrder
 	target := accounts.CollectionTarget{ID: job.Run.EndpointID, Revision: job.EndpointRevision, MT4: job.Config, MT5: job.MT5Config}
-	job.Run.EndpointID, err = e.collect(fetchCtx, job.Account, &storage.DailyReport{}, job.Run.ID, target, job.Backups, job.MT5Config != nil,
-		func(attempt context.Context, target endpointAttempt) error {
+	outcome := e.collect(fetchCtx, job.Account, &storage.DailyReport{}, job.Run.ID, "daily", target, job.Backups, job.MT5Config != nil,
+		func(attempt context.Context, ep endpointAttempt) error {
 			var err error
-			if target.MT5 != nil {
-				orders, err = e.readMT5Deals(attempt, target, mt5.HistoryRange{Start: job.Day.Start, End: job.Day.End}, job.NativeCurrency, 0, logger)
+			if ep.MT5 != nil {
+				orders, err = e.readMT5Deals(attempt, ep, mt5.HistoryRange{Start: job.Day.Start, End: job.Day.End}, job.NativeCurrency, 0, logger)
 			} else {
-				result, err = e.fetch(attempt, target.MT4, mt4.Options{History: &mt4.HistoryRange{Start: job.Day.Start, End: job.Day.End}})
+				result, err = e.callMT4Fetch(attempt, job.Account, ep, mt4.Options{History: &mt4.HistoryRange{Start: job.Day.Start, End: job.Day.End}})
 			}
 			return err
 		})
+	job.Run.EndpointID = outcome.EndpointID
+	err = outcome.Err
 	job.Config.Password = ""
+	if job.MT5Config != nil {
+		job.MT5Config.Password = ""
+	}
 	finished := time.Now()
 	if err == nil {
 		err = fetchCtx.Err()
@@ -135,13 +162,30 @@ func (e *Engine) runDaily(ctx context.Context, id string) {
 		if failure.Canceled {
 			level = slog.LevelInfo
 		}
-		logger.Log(ctx, level, "daily_sync_failed", "code", failure.Code, "operation", failure.Operation, "duration_ms", finished.UnixMilli()-job.Run.StartedAtMS)
+		failAttrs := append([]any{
+			"code", failure.Code,
+			"operation", failure.Operation,
+			"duration_ms", finished.UnixMilli() - job.Run.StartedAtMS,
+			"endpoint_slot", outcome.EndpointSlot,
+			"endpoint_revision", outcome.EndpointRevision,
+			"attempts", outcome.Attempts,
+		}, outcome.logAttrs()...)
+		logger.Log(ctx, level, "daily_sync_failed", failAttrs...)
 		endCtx, endCancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer endCancel()
 		if err = e.accounts.FailDaily(endCtx, job, failure); err != nil {
-			e.stopForStorageFailure()
+			e.handleStorageError("fail_daily", err)
+		} else {
+			e.recordStorageSuccess()
 		}
 	} else {
-		logger.Info("daily_sync_completed", "duration_ms", finished.UnixMilli()-job.Run.StartedAtMS)
+		e.recordStorageSuccess()
+		okAttrs := append([]any{
+			"duration_ms", finished.UnixMilli() - job.Run.StartedAtMS,
+			"endpoint_slot", outcome.EndpointSlot,
+			"endpoint_revision", outcome.EndpointRevision,
+			"attempts", outcome.Attempts,
+		}, outcome.logAttrs()...)
+		logger.Info("daily_sync_completed", okAttrs...)
 	}
 }

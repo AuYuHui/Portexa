@@ -77,7 +77,7 @@ func TestEveryReadConnectionHasPragmasAndIsReadOnly(t *testing.T) {
 		if err = conn.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&mode); err != nil {
 			t.Fatal(err)
 		}
-		if foreignKeys != 1 || busy != 1000 || mode != "wal" {
+		if foreignKeys != 1 || busy != 5000 || mode != "wal" {
 			t.Fatal("connection pragmas", foreignKeys, busy, mode)
 		}
 		if _, err = conn.ExecContext(ctx, "CREATE TABLE forbidden(x INTEGER)"); err == nil {
