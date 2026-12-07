@@ -69,8 +69,17 @@ func historyReplyWithManifest(row []byte) []byte {
 func TestHistoryRequiresCompleteReplyForRequestedSequence(t *testing.T) {
 	const login, seq, start, end = 12345, 4, 1000, 2000
 	row := historyTrade(login, start*1000+123)
-	cacheReply := historyReply(nil)[:21]
-	cacheReply[17] = 1
+	emptyMode1 := historyReply(nil)[:21]
+	binary.LittleEndian.PutUint32(emptyMode1[17:21], 1)
+	emptyMode1Trailing := append(bytes.Clone(emptyMode1), 0x00)
+	mixedMode1AndFull := make([]byte, 0, 21+12+4+len(row))
+	mixedMode1AndFull = append(mixedMode1AndFull, emptyMode1...)
+	binary.LittleEndian.PutUint32(mixedMode1AndFull[5:9], 2) // 2 month groups
+	group2 := make([]byte, 16)
+	binary.LittleEndian.PutUint32(group2[8:12], 2)  // full records
+	binary.LittleEndian.PutUint32(group2[12:16], 1) // 1 deal
+	mixedMode1AndFull = append(mixedMode1AndFull, group2...)
+	mixedMode1AndFull = append(mixedMode1AndFull, row...)
 	manifestReply := historyReplyWithManifest(row)
 	oversizedManifest := bytes.Clone(manifestReply)
 	binary.LittleEndian.PutUint32(oversizedManifest[21:25], math.MaxUint32)
@@ -91,7 +100,10 @@ func TestHistoryRequiresCompleteReplyForRequestedSequence(t *testing.T) {
 		{name: "missing final", kind: protocol.TypeHistory, seq: seq, payload: historyReply(row), fail: true},
 		{name: "truncated record", kind: protocol.TypeHistory, seq: seq, flags: protocol.FlagFinal, payload: historyReply(row)[:28], fail: true},
 		{name: "invalid compression", kind: protocol.TypeHistory, seq: seq, flags: protocol.FlagFinal | protocol.FlagCompressed, payload: []byte{0}, fail: true},
-		{name: "cache-only response", kind: protocol.TypeHistory, seq: seq, flags: protocol.FlagFinal, payload: cacheReply, fail: true},
+		{name: "empty month group_mode=1", kind: protocol.TypeHistory, seq: seq, flags: protocol.FlagFinal, payload: emptyMode1, want: 0},
+		{name: "group_mode=1 with trailing bytes", kind: protocol.TypeHistory, seq: seq, flags: protocol.FlagFinal, payload: emptyMode1Trailing, fail: true},
+		{name: "group_mode=1 truncated header", kind: protocol.TypeHistory, seq: seq, flags: protocol.FlagFinal, payload: emptyMode1[:18], fail: true},
+		{name: "mixed group_mode=1 and full month", kind: protocol.TypeHistory, seq: seq, flags: protocol.FlagFinal, payload: mixedMode1AndFull, want: 1},
 		{name: "different login", kind: protocol.TypeHistory, seq: seq, flags: protocol.FlagFinal, payload: historyReply(historyTrade(login+1, start*1000)), fail: true},
 		{name: "complete empty", kind: protocol.TypeHistory, seq: seq, flags: protocol.FlagFinal, payload: historyReply(nil)},
 		{name: "exclusive end", kind: protocol.TypeHistory, seq: seq, flags: protocol.FlagFinal, payload: historyReply(historyTrade(login, end*1000))},

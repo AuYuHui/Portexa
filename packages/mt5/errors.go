@@ -213,7 +213,7 @@ func classifyMT5NetError(phase string, err error, ctxErr error) NetErrClass {
 	if errors.Is(err, protocol.ErrTruncatedFrame) {
 		return NetErrTruncatedFrame
 	}
-	if errors.Is(err, protocol.ErrProtocolMismatch) {
+	if errors.Is(err, protocol.ErrProtocolMismatch) || errors.Is(err, protocol.ErrReadOnlyViolation) {
 		return NetErrProtocolMismatch
 	}
 	if errors.Is(err, syscall.ECONNREFUSED) {

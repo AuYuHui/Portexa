@@ -43,6 +43,13 @@ func buildMT5CFDPayload(login uint64, includeFullCatalog bool) []byte {
 			binary.LittleEndian.PutUint32(symbol[cursor:], 1)
 		}
 		copy(symbol[8:72], protocol.EncodeUTF16LE("TESTUSD"))
+		copy(symbol[1288:1320], protocol.EncodeUTF16LE("TEST"))
+		copy(symbol[1320:1352], protocol.EncodeUTF16LE("USD"))
+		copy(symbol[1352:1384], protocol.EncodeUTF16LE("TEST"))
+		binary.LittleEndian.PutUint32(symbol[1424:1428], 2)
+		putMarginFloat(symbol, 1428, 0.01)
+		putMarginFloat(symbol, 1436, 100)
+		binary.LittleEndian.PutUint32(symbol[1444:1448], 101)
 		putMarginFloat(symbol, 1648, 10)
 		binary.LittleEndian.PutUint32(symbol[1660:], 4)
 		group := symbol[1952:]
@@ -247,8 +254,11 @@ func TestFetchWithOptionsMarketCacheReuseAndMargin(t *testing.T) {
 	if res1.CatalogMode != mt5.CatalogModeFull || !res1.Account.MarginAvailable || res1.Account.Margin != 46.67 {
 		t.Fatalf("unexpected cold result: mode=%q marginAvailable=%v margin=%v", res1.CatalogMode, res1.Account.MarginAvailable, res1.Account.Margin)
 	}
-	if !cache.HasMarginSpecs() || !bytes.Equal(cache.Descriptor(), mt5.DefaultMarketCache()) {
-		t.Fatal("MarketCache did not retain descriptor and margin specs after full sync")
+	if !cache.HasMarginSpecs() || !cache.HasSymbolSpecs() || !bytes.Equal(cache.Descriptor(), mt5.DefaultMarketCache()) {
+		t.Fatal("MarketCache did not retain descriptor, margin specs, and symbol specs after full sync")
+	}
+	if spec, ok := cache.SymbolSpec("TESTUSD"); !ok || spec.SymbolID != 101 || spec.Digits != 2 || spec.ContractSize != 10 || spec.CurrencyProfit != "USD" {
+		t.Fatalf("unexpected cached SymbolSpec: ok=%v spec=%+v", ok, spec)
 	}
 	if len(evs1) != 3 || evs1[2].Phase != mt5.SnapshotAccountSync || evs1[2].CatalogMode != mt5.CatalogModeFull || evs1[2].PositionsCount != 2 || evs1[2].PayloadBytes != res1.PayloadBytes {
 		t.Fatalf("unexpected cold phase events: %+v", evs1)
@@ -416,8 +426,8 @@ func TestHistoryDealsDiagnosticsAndErrorClasses(t *testing.T) {
 	const start, end = uint32(1_795_132_800), uint32(1_795_219_200)
 
 	validRow := historyTrade(login, int64(start)*1000+500)
-	cacheOnly := historyReply(nil)[:21]
-	binary.LittleEndian.PutUint32(cacheOnly[17:21], 1)
+	emptyMode1Trailing := append(bytes.Clone(historyReply(nil)[:21]), 0x99)
+	binary.LittleEndian.PutUint32(emptyMode1Trailing[17:21], 1)
 
 	unknownGroupMode := historyReply(nil)[:21]
 	binary.LittleEndian.PutUint32(unknownGroupMode[17:21], 99)
@@ -442,7 +452,7 @@ func TestHistoryDealsDiagnosticsAndErrorClasses(t *testing.T) {
 		{"eof_before_deals", 0, nil, true, mt5.NetErrEOF, "", mt5.ErrConnection},
 		{"decompression_failed", protocol.FlagFinal | protocol.FlagCompressed, []byte{0, 1}, false, mt5.NetErrDecompressionFailed, "lzo_header_truncated", mt5.ErrProtocol},
 		{"truncated_deal_row", protocol.FlagFinal, truncatedRow, false, mt5.NetErrTruncatedFrame, "deals_row_truncated", mt5.ErrProtocol},
-		{"cache_only_mode", protocol.FlagFinal, cacheOnly, false, mt5.NetErrProtocolMismatch, "deals_cache_only_mode", mt5.ErrProtocol},
+		{"mode1_trailing_bytes", protocol.FlagFinal, emptyMode1Trailing, false, mt5.NetErrProtocolMismatch, "deals_trailing_bytes", mt5.ErrProtocol},
 		{"unknown_group_mode", protocol.FlagFinal, unknownGroupMode, false, mt5.NetErrProtocolMismatch, "deals_unknown_group_mode", mt5.ErrProtocol},
 		{"login_mismatch", protocol.FlagFinal, wrongLogin, false, mt5.NetErrProtocolMismatch, "deals_login_mismatch", mt5.ErrProtocol},
 		{"trailing_bytes", protocol.FlagFinal, trailing, false, mt5.NetErrProtocolMismatch, "deals_trailing_bytes", mt5.ErrProtocol},

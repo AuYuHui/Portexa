@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -9,7 +10,8 @@ import (
 
 // A broker can send complete month groups even for a short requested interval.
 // Keep the wire-frame limit and bound the full expanded reply independently.
-const maxHistoryReplySize = 128 * 1024 * 1024
+const MaxHistoryReplySize = 128 * 1024 * 1024
+const maxHistoryReplySize = MaxHistoryReplySize
 
 type historyReplyReader struct {
 	conn     io.Reader
@@ -82,6 +84,11 @@ func wrapHistoryReadErr(err error, reason string) error {
 	return err
 }
 
+// ParseHistoryReplyPayload parses a complete reassembled 0x65 deal history payload.
+func ParseHistoryReplyPayload(payload []byte, login uint64, start, end uint32) ([]DealRecord, error) {
+	return parseHistoryReply(bytes.NewReader(payload), login, start, end)
+}
+
 func parseHistoryReply(reply io.Reader, login uint64, start, end uint32) ([]DealRecord, error) {
 	var header [9]byte
 	if _, err := io.ReadFull(reply, header[:]); err != nil {
@@ -111,7 +118,11 @@ func parseHistoryReply(reply io.Reader, login uint64, start, end uint32) ([]Deal
 				return nil, err
 			}
 		case 1:
-			return nil, &ParseDetailError{Reason: "deals_cache_only_mode", Err: ErrProtocolMismatch}
+			// Empty / unchanged month group: only the 12-byte group header is sent
+			// (no deal count, no rows, no footer). Verified live on MT5 build 6230
+			// when querying an empty window with zero cached month descriptors.
+			// Any unexpected trailing payload is still rejected by the EOF check below.
+			continue
 		case 2, 3, 4:
 			// Full records without a ticket manifest.
 		default:

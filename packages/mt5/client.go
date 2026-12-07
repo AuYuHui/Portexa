@@ -29,12 +29,13 @@ type Config struct {
 }
 
 var (
-	ErrConfig        = errors.New("invalid MT5 connection configuration")
-	ErrReadOnly      = errors.New("MT5 investor password required")
-	ErrProtocol      = errors.New("unexpected MT5 protocol response")
-	ErrConnection    = errors.New("MT5 connection lost")
-	ErrRejected      = errors.New("MT5 server rejected the request")
-	ErrResourceLimit = errors.New("MT5 response exceeded the message limit")
+	ErrConfig         = errors.New("invalid MT5 connection configuration")
+	ErrReadOnly       = errors.New("MT5 investor password required")
+	ErrProtocol       = errors.New("unexpected MT5 protocol response")
+	ErrConnection     = errors.New("MT5 connection lost")
+	ErrRejected       = errors.New("MT5 server rejected the request")
+	ErrResourceLimit  = errors.New("MT5 response exceeded the message limit")
+	ErrSymbolNotFound = errors.New("MT5 symbol not found in market catalog")
 )
 
 func ValidPassword(password string) bool {
@@ -101,8 +102,8 @@ func FetchWithOptions(ctx context.Context, cfg Config, options SnapshotOptions) 
 	if !validConfig(cfg) {
 		return Result{}, ErrConfig
 	}
-	descriptor, fullCatalog, mode, cachedSpecs := resolveCatalogPlan(cfg, options)
-	res, err := fetchSnapshotOnce(ctx, cfg, options, descriptor, fullCatalog, mode, cachedSpecs)
+	descriptor, fullCatalog, mode, cachedSpecs, cachedSymbols := resolveCatalogPlan(cfg, options)
+	res, err := fetchSnapshotOnce(ctx, cfg, options, descriptor, fullCatalog, mode, cachedSpecs, cachedSymbols)
 	if err == nil {
 		return res, nil
 	}
@@ -114,12 +115,13 @@ func FetchWithOptions(ctx context.Context, cfg Config, options SnapshotOptions) 
 	if !shouldFallback {
 		return Result{}, err
 	}
-	return fetchSnapshotOnce(ctx, cfg, options, protocol.DefaultMarketCache, false, CatalogModeFallbackCompact, cachedSpecs)
+	return fetchSnapshotOnce(ctx, cfg, options, protocol.DefaultMarketCache, false, CatalogModeFallbackCompact, cachedSpecs, cachedSymbols)
 }
 
-func resolveCatalogPlan(cfg Config, options SnapshotOptions) (descriptor []byte, fullCatalog bool, mode CatalogMode, cachedSpecs map[string]protocol.MarginSymbol) {
-	cacheDesc, preferCompact, specs := options.Cache.snapshot()
+func resolveCatalogPlan(cfg Config, options SnapshotOptions) (descriptor []byte, fullCatalog bool, mode CatalogMode, cachedSpecs map[string]protocol.MarginSymbol, cachedSymbols map[string]SymbolSpec) {
+	cacheDesc, preferCompact, specs, symbols := options.Cache.snapshot()
 	cachedSpecs = specs
+	cachedSymbols = symbols
 
 	explicitDesc := options.MarketCache
 	if len(explicitDesc) == 0 {
@@ -131,20 +133,20 @@ func resolveCatalogPlan(cfg Config, options SnapshotOptions) (descriptor []byte,
 
 	if options.FullCatalog != nil {
 		if *options.FullCatalog {
-			return nil, true, CatalogModeFull, cachedSpecs
+			return nil, true, CatalogModeFull, cachedSpecs, cachedSymbols
 		}
 		if len(explicitDesc) == 0 {
 			explicitDesc = protocol.DefaultMarketCache
 		}
-		return explicitDesc, false, CatalogModeCached, cachedSpecs
+		return explicitDesc, false, CatalogModeCached, cachedSpecs, cachedSymbols
 	}
 	if len(explicitDesc) > 0 {
-		return explicitDesc, false, CatalogModeCached, cachedSpecs
+		return explicitDesc, false, CatalogModeCached, cachedSpecs, cachedSymbols
 	}
 	if preferCompact {
-		return protocol.DefaultMarketCache, false, CatalogModeCached, cachedSpecs
+		return protocol.DefaultMarketCache, false, CatalogModeCached, cachedSpecs, cachedSymbols
 	}
-	return nil, true, CatalogModeFull, cachedSpecs
+	return nil, true, CatalogModeFull, cachedSpecs, cachedSymbols
 }
 
 func fetchSnapshotOnce(
@@ -155,7 +157,30 @@ func fetchSnapshotOnce(
 	fullCatalog bool,
 	mode CatalogMode,
 	cachedSpecs map[string]protocol.MarginSymbol,
+	cachedSymbols map[string]SymbolSpec,
 ) (Result, error) {
+	conn, _, syncRes, effectiveCache, err := connectAndSync(ctx, cfg, options, marketCache, fullCatalog, mode, cachedSpecs)
+	if err != nil {
+		return Result{}, err
+	}
+	_ = conn.Close()
+
+	if options.Cache != nil {
+		options.Cache.update(effectiveCache, mode == CatalogModeFallbackCompact, syncRes.MarginSpecs, syncRes.SymbolSpecs)
+	}
+	symbolSpecs := mergeSymbolSpecs(cachedSymbols, syncRes.SymbolSpecs)
+	return buildResultFromSync(cfg.Server, syncRes, mode, effectiveCache, symbolSpecs), nil
+}
+
+func connectAndSync(
+	ctx context.Context,
+	cfg Config,
+	options SnapshotOptions,
+	marketCache []byte,
+	fullCatalog bool,
+	mode CatalogMode,
+	cachedSpecs map[string]protocol.MarginSymbol,
+) (net.Conn, *protocol.AuthSession, *protocol.SyncResult, []byte, error) {
 	emit := func(event SnapshotPhaseEvent) {
 		if options.OnPhase != nil {
 			options.OnPhase(event)
@@ -176,16 +201,21 @@ func fetchSnapshotOnce(
 			Detail:      ErrorDetail(classified),
 			Err:         classified,
 		})
-		return Result{}, classified
+		return nil, nil, nil, nil, classified
 	}
 	emit(SnapshotPhaseEvent{
 		Phase:       SnapshotConnect,
 		Duration:    time.Since(started),
 		CatalogMode: mode,
 	})
-	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
+	keepConn := false
+	defer func() {
+		stop()
+		if !keepConn {
+			_ = conn.Close()
+		}
+	}()
 
 	started = time.Now()
 	if deadline, ok := ctx.Deadline(); ok {
@@ -199,7 +229,7 @@ func fetchSnapshotOnce(
 				Detail:      ErrorDetail(classified),
 				Err:         classified,
 			})
-			return Result{}, classified
+			return nil, nil, nil, nil, classified
 		}
 	}
 	session, err := protocol.HandshakeAndAuthenticate(conn, conn, cfg.Login, cfg.Password)
@@ -213,7 +243,7 @@ func fetchSnapshotOnce(
 			Detail:      ErrorDetail(classified),
 			Err:         classified,
 		})
-		return Result{}, classified
+		return nil, nil, nil, nil, classified
 	}
 	emit(SnapshotPhaseEvent{
 		Phase:        SnapshotHandshake,
@@ -246,7 +276,7 @@ func fetchSnapshotOnce(
 			Detail:       ErrorDetail(classified),
 			Err:          classified,
 		})
-		return Result{}, classified
+		return nil, nil, nil, nil, classified
 	}
 	emit(SnapshotPhaseEvent{
 		Phase:          SnapshotAccountSync,
@@ -260,13 +290,95 @@ func fetchSnapshotOnce(
 	if len(effectiveCache) == 0 {
 		effectiveCache = protocol.DefaultMarketCache
 	}
-	if options.Cache != nil {
-		options.Cache.update(effectiveCache, mode == CatalogModeFallbackCompact, syncRes.MarginSpecs)
-	}
+	keepConn = true
+	return conn, session, syncRes, effectiveCache, nil
+}
 
+func mergeSymbolSpecs(cached map[string]SymbolSpec, fresh map[string]protocol.SymbolSpec) map[string]SymbolSpec {
+	if len(cached) == 0 && len(fresh) == 0 {
+		return nil
+	}
+	out := make(map[string]SymbolSpec, len(cached)+len(fresh))
+	for k, v := range cached {
+		out[k] = v
+	}
+	for k, v := range symbolSpecsFromProtocol(fresh) {
+		out[k] = v
+	}
+	return out
+}
+
+func positionFromProtocol(p protocol.PositionSnapshot, symbolSpecs map[string]SymbolSpec) Position {
+	digits := p.PriceDigits
+	if digits == 0 {
+		if spec, ok := symbolSpecs[p.Symbol]; ok && spec.Digits > 0 {
+			digits = spec.Digits
+		} else {
+			digits = 2
+		}
+	}
+	volUnits := p.VolumeUnits
+	if volUnits == 0 && p.Lots > 0 {
+		volUnits = uint64(p.Lots*100_000_000 + 0.5)
+	}
+	contractSize := p.ContractSize
+	if contractSize <= 0 {
+		if spec, ok := symbolSpecs[p.Symbol]; ok && spec.ContractSize > 0 {
+			contractSize = spec.ContractSize
+		}
+	}
+	return Position{
+		ID:             p.Ticket,
+		Identifier:     p.Identifier,
+		NativeTicket:   p.NativeTicket,
+		Symbol:         p.Symbol,
+		Side:           uint32(p.Type),
+		Digits:         digits,
+		OpenTime:       p.OpenTime,
+		VolumeUnits:    volUnits,
+		OpenPrice:      p.OpenPrice,
+		CurrentPrice:   p.CurrentPrice,
+		SL:             p.SL,
+		TP:             p.TP,
+		Profit:         p.Profit,
+		Swap:           p.Swap,
+		RateProfit:     p.RateProfit,
+		ContractSize:   contractSize,
+		CurrencyDigits: p.CurrencyDigits,
+	}
+}
+
+func orderFromProtocol(o protocol.OrderSnapshot, symbolSpecs map[string]SymbolSpec) PendingOrder {
+	digits := o.Digits
+	if digits == 0 {
+		if spec, ok := symbolSpecs[o.Symbol]; ok && spec.Digits > 0 {
+			digits = spec.Digits
+		} else {
+			digits = 2
+		}
+	}
+	volUnits := o.VolumeUnits
+	if volUnits == 0 && o.Lots > 0 {
+		volUnits = uint64(o.Lots*100_000_000 + 0.5)
+	}
+	return PendingOrder{
+		Ticket:               o.Ticket,
+		Symbol:               o.Symbol,
+		Type:                 uint32(o.Type),
+		Digits:               digits,
+		SetupTime:            o.OpenTime,
+		RemainingVolumeUnits: volUnits,
+		Price:                o.Price,
+		CurrentPrice:         o.CurrentPrice,
+		SL:                   o.SL,
+		TP:                   o.TP,
+	}
+}
+
+func buildResultFromSync(server string, syncRes *protocol.SyncResult, mode CatalogMode, effectiveCache []byte, symbolSpecs map[string]SymbolSpec) Result {
 	res := Result{
 		Account: Account{
-			Server:          cfg.Server,
+			Server:          server,
 			Currency:        syncRes.Account.Currency,
 			Balance:         syncRes.Account.Balance,
 			Credit:          syncRes.Account.Credit,
@@ -277,43 +389,15 @@ func fetchSnapshotOnce(
 		},
 		CatalogMode:  mode,
 		MarketCache:  bytes.Clone(effectiveCache),
-		PayloadBytes: payloadBytes,
+		PayloadBytes: syncRes.PayloadBytes,
 	}
-
 	for _, p := range syncRes.Positions {
-		res.Positions = append(res.Positions, Position{
-			ID:           p.Ticket,
-			Identifier:   p.Identifier,
-			NativeTicket: p.NativeTicket,
-			Symbol:       p.Symbol,
-			Side:         uint32(p.Type),
-			Digits:       2,
-			OpenTime:     p.OpenTime,
-			VolumeUnits:  uint64(p.Lots*100000000 + 0.5),
-			OpenPrice:    p.OpenPrice,
-			CurrentPrice: p.CurrentPrice,
-			SL:           p.SL,
-			TP:           p.TP,
-			Profit:       p.Profit,
-			Swap:         p.Swap,
-		})
+		res.Positions = append(res.Positions, positionFromProtocol(p, symbolSpecs))
 	}
-
 	for _, o := range syncRes.Orders {
-		res.Orders = append(res.Orders, PendingOrder{
-			Ticket:               o.Ticket,
-			Symbol:               o.Symbol,
-			Type:                 uint32(o.Type),
-			Digits:               2,
-			SetupTime:            o.OpenTime,
-			RemainingVolumeUnits: uint64(o.Lots*100000000 + 0.5),
-			Price:                o.Price,
-			SL:                   o.SL,
-			TP:                   o.TP,
-		})
+		res.Orders = append(res.Orders, orderFromProtocol(o, symbolSpecs))
 	}
-
-	return res, nil
+	return res
 }
 
 func mapProtocolError(err error) error {

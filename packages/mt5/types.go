@@ -65,6 +65,21 @@ func (a Account) IsInvestor() bool {
 	return a.Investor
 }
 
+// SymbolSpec holds verified market specification metadata parsed from the
+// MT5 0x07 full catalog. It can be cached in MarketCache across reconnects.
+type SymbolSpec struct {
+	Symbol         string
+	SymbolID       uint32
+	Digits         uint32
+	Point          float64
+	Multiply       float64
+	ContractSize   float64
+	CalcMode       uint32
+	CurrencyBase   string
+	CurrencyProfit string
+	CurrencyMargin string
+}
+
 type Position struct {
 	ID                              uint64
 	Identifier, NativeTicket        uint64 // Stable deal position ID and the current native ticket.
@@ -73,6 +88,9 @@ type Position struct {
 	VolumeUnits                     uint64 // 1 lot = 100,000,000 units
 	OpenPrice, CurrentPrice, SL, TP float64
 	Profit, Commission, Swap        float64
+	RateProfit                      float64
+	ContractSize                    float64
+	CurrencyDigits                  uint32
 }
 
 type PendingOrder struct {

@@ -109,32 +109,40 @@ type AccountSnapshot struct {
 }
 
 type PositionSnapshot struct {
-	Identifier   uint64
-	NativeTicket uint64
-	Ticket       uint64
-	Symbol       string
-	Type         int // 0 buy, 1 sell
-	Lots         float64
-	OpenPrice    float64
-	CurrentPrice float64
-	SL           float64
-	TP           float64
-	Profit       float64
-	Swap         float64
-	OpenTime     uint32
-	Comment      string
+	Identifier     uint64
+	NativeTicket   uint64
+	Ticket         uint64
+	Symbol         string
+	Type           int // 0 buy, 1 sell
+	Lots           float64
+	VolumeUnits    uint64
+	OpenPrice      float64
+	CurrentPrice   float64
+	SL             float64
+	TP             float64
+	Profit         float64
+	Swap           float64
+	RateProfit     float64
+	ContractSize   float64
+	PriceDigits    uint32
+	CurrencyDigits uint32
+	OpenTime       uint32
+	Comment        string
 }
 
 type OrderSnapshot struct {
-	Ticket   uint64
-	Symbol   string
-	Type     int
-	Lots     float64
-	Price    float64
-	SL       float64
-	TP       float64
-	OpenTime uint32
-	Comment  string
+	Ticket       uint64
+	Symbol       string
+	Type         int
+	Lots         float64
+	VolumeUnits  uint64
+	Digits       uint32
+	Price        float64
+	CurrentPrice float64
+	SL           float64
+	TP           float64
+	OpenTime     uint32
+	Comment      string
 }
 
 type SyncResult struct {
@@ -144,6 +152,7 @@ type SyncResult struct {
 	RawData      []byte
 	PayloadBytes int
 	MarginSpecs  map[string]MarginSymbol
+	SymbolSpecs  map[string]SymbolSpec
 }
 
 func BuildSyncRequest(session *AuthSession, login uint64, opts ...SyncOptions) ([]byte, error) {
@@ -334,9 +343,9 @@ func ParseSyncPayloadWithCache(payload []byte, login uint64, cachedSpecs map[str
 		PayloadBytes: len(payload),
 	}
 
-	// Parse positions (Tag 0x20) and orders (Tag 0x1F) from the post-account trades section.
+	// Parse positions (Tag 0x24 / 0x20) and orders (Tag 0x1F) from the post-account trades section.
 	parseEmbeddedRecords(payload, end, res)
-	res.Account.Margin, res.Account.MarginAvailable, res.MarginSpecs = calculateNativeMargin(payload[:off], payload[end:], res, cachedSpecs)
+	res.Account.Margin, res.Account.MarginAvailable, res.MarginSpecs, res.SymbolSpecs = calculateNativeMargin(payload[:off], payload[end:], res, cachedSpecs)
 	return res, nil
 }
 
@@ -361,71 +370,88 @@ func parseEmbeddedRecords(payload []byte, start int, res *SyncResult) {
 	}
 
 	// 1. Scan for standard MT5 native 672-byte position/order records using SIMD bytes.Index.
+	// Login sits at record offset +72, so the record spans [i-72 : i+600].
 	const rec672 = 672
-	if start+rec672 <= len(payload) {
-		scanEnd := len(payload) - rec672 + 8
+	const tailFromLogin = rec672 - posLoginOffset // 600
+	if start+tailFromLogin <= len(payload) {
+		scanEnd := len(payload) - tailFromLogin + 8
 		for pos := start; pos+8 <= scanEnd; {
 			rel := bytes.Index(payload[pos:scanEnd], loginBytes)
 			if rel < 0 {
 				break
 			}
 			i := pos + rel
-			rec := payload[i : i+rec672]
-			symbol := decodeUTF16String(rec[48:112])
-			ticket := binary.LittleEndian.Uint64(rec[216:224])
+			rec := payload[i : i+tailFromLogin]
+			symbol := decodeUTF16String(rec[posSymbolOffset-posLoginOffset : posSymbolEnd-posLoginOffset])
+			identifier := binary.LittleEndian.Uint64(rec[posIdentifierOffset-posLoginOffset : posIdentifierOffset-posLoginOffset+8])
+			ticket := identifier
 			if ticket == 0 {
-				ticket = binary.LittleEndian.Uint64(rec[208:216])
+				ticket = binary.LittleEndian.Uint64(rec[posFallbackTicketOffset-posLoginOffset : posFallbackTicketOffset-posLoginOffset+8])
 			}
 			if len(symbol) >= 2 && ticket > 0 && markSeen(ticket) {
-				openTime := binary.LittleEndian.Uint32(rec[32:36])
-				side := int(binary.LittleEndian.Uint32(rec[112:116]))
-				openPrice := math.Float64frombits(binary.LittleEndian.Uint64(rec[120:128]))
-				currPrice := math.Float64frombits(binary.LittleEndian.Uint64(rec[128:136]))
-				sl := math.Float64frombits(binary.LittleEndian.Uint64(rec[136:144]))
-				tp := math.Float64frombits(binary.LittleEndian.Uint64(rec[144:152]))
-				volumeUnits := binary.LittleEndian.Uint64(rec[152:160])
+				openTime := binary.LittleEndian.Uint32(rec[posOpenTimeOffset-posLoginOffset : posOpenTimeOffset-posLoginOffset+4])
+				side := int(binary.LittleEndian.Uint32(rec[posSideOffset-posLoginOffset : posSideOffset-posLoginOffset+4]))
+				openPrice := finiteOrZero(floatAt(rec, posOpenPriceOffset-posLoginOffset))
+				currPrice := finiteOrZero(floatAt(rec, posCurrentPriceOffset-posLoginOffset))
+				sl := finiteOrZero(floatAt(rec, posSLOffset-posLoginOffset))
+				tp := finiteOrZero(floatAt(rec, posTPOffset-posLoginOffset))
+				volumeUnits := binary.LittleEndian.Uint64(rec[posVolumeUnitsOffset-posLoginOffset : posVolumeUnitsOffset-posLoginOffset+8])
 				lots := float64(volumeUnits) / 100_000_000.0
-				if lots <= 0 {
-					lots = math.Float64frombits(binary.LittleEndian.Uint64(rec[288:296]))
+				contractSize := finiteOrZero(floatAt(rec, posContractSizeOffset-posLoginOffset))
+				if lots <= 0 && contractSize > 0 {
+					lots = contractSize
 				}
-				profit := math.Float64frombits(binary.LittleEndian.Uint64(rec[160:168]))
-				comment := decodeUTF16String(rec[224:])
+				profit := finiteOrZero(floatAt(rec, posProfitOffset-posLoginOffset))
+				swap := finiteOrZero(floatAt(rec, posSwapOffset-posLoginOffset))
+				rateProfit := finiteOrZero(floatAt(rec, posRateProfitOffset-posLoginOffset))
+				priceDigits := binary.LittleEndian.Uint32(rec[posPriceDigitsOffset-posLoginOffset : posPriceDigitsOffset-posLoginOffset+4])
+				currencyDigits := binary.LittleEndian.Uint32(rec[posCurrencyDigitsOffset-posLoginOffset : posCurrencyDigitsOffset-posLoginOffset+4])
+				comment := decodeUTF16String(rec[posCommentOffset-posLoginOffset : posCommentEnd-posLoginOffset])
 
 				if side <= 1 {
 					position := PositionSnapshot{
-						Ticket:       ticket,
-						Symbol:       symbol,
-						Type:         side,
-						Lots:         lots,
-						OpenPrice:    openPrice,
-						CurrentPrice: currPrice,
-						SL:           sl,
-						TP:           tp,
-						Profit:       profit,
-						OpenTime:     openTime,
-						Comment:      comment,
+						Ticket:         ticket,
+						Symbol:         symbol,
+						Type:           side,
+						Lots:           lots,
+						VolumeUnits:    volumeUnits,
+						OpenPrice:      openPrice,
+						CurrentPrice:   currPrice,
+						SL:             sl,
+						TP:             tp,
+						Profit:         profit,
+						Swap:           swap,
+						RateProfit:     rateProfit,
+						ContractSize:   contractSize,
+						PriceDigits:    priceDigits,
+						CurrencyDigits: currencyDigits,
+						OpenTime:       openTime,
+						Comment:        comment,
 					}
-					if i >= 72 {
+					if i >= posLoginOffset {
 						// The record starts 72 bytes before login. idn can change on
 						// a netting reversal while expert_position_id stays stable.
-						position.NativeTicket = binary.LittleEndian.Uint64(payload[i-72 : i-64])
-						position.Identifier = binary.LittleEndian.Uint64(rec[216:224])
+						position.NativeTicket = binary.LittleEndian.Uint64(payload[i-posLoginOffset : i-posLoginOffset+8])
+						position.Identifier = identifier
 					}
 					res.Positions = append(res.Positions, position)
 				} else if side <= 7 {
 					res.Orders = append(res.Orders, OrderSnapshot{
-						Ticket:   ticket,
-						Symbol:   symbol,
-						Type:     side,
-						Lots:     lots,
-						Price:    openPrice,
-						SL:       sl,
-						TP:       tp,
-						OpenTime: openTime,
-						Comment:  comment,
+						Ticket:       ticket,
+						Symbol:       symbol,
+						Type:         side,
+						Lots:         lots,
+						VolumeUnits:  volumeUnits,
+						Digits:       priceDigits,
+						Price:        openPrice,
+						CurrentPrice: currPrice,
+						SL:           sl,
+						TP:           tp,
+						OpenTime:     openTime,
+						Comment:      comment,
 					})
 				}
-				pos = i + rec672
+				pos = i + tailFromLogin
 			} else {
 				pos = i + 1
 			}
