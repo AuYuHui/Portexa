@@ -46,6 +46,13 @@ type Options struct {
 	MetricsInterval         time.Duration
 	WALBytesProvider        func() int64
 	HealthNow               func() time.Time
+	OpenMT4Session          MT4SessionOpener
+	OpenMT5Session          MT5SessionOpener
+	StreamReconcileInterval time.Duration
+	StreamGracePeriod       time.Duration
+	StreamTickThrottle      time.Duration
+	StreamCooldowns         []time.Duration
+	StreamWatchCheckPeriod  time.Duration
 }
 
 type Engine struct {
@@ -92,9 +99,12 @@ type Engine struct {
 	learningActive     bool
 	health             *EndpointHealthTracker
 	metrics            *collectorMetrics
+	streams            *streamManager
 }
 
 func New(service *accounts.Service, fetch Fetcher, options Options) *Engine {
+	customMT4Fetch := fetch != nil || options.FetchMT4WithMeta != nil
+	customMT5Fetch := options.FetchMT5 != nil || options.FetchMT5WithOptions != nil || options.FetchMT5WithMeta != nil
 	if fetch == nil {
 		fetch = mt4.Fetch
 	}
@@ -165,7 +175,19 @@ func New(service *accounts.Service, fetch Fetcher, options Options) *Engine {
 		Cooldowns:        options.CircuitCooldowns,
 		Now:              options.HealthNow,
 	})
-	return &Engine{
+	openMT4 := options.OpenMT4Session
+	if openMT4 == nil && !customMT4Fetch {
+		openMT4 = func(ctx context.Context, cfg mt4.Config, opts mt4.SessionOptions) (MT4StreamSession, error) {
+			return mt4.OpenSession(ctx, cfg, opts)
+		}
+	}
+	openMT5 := options.OpenMT5Session
+	if openMT5 == nil && !customMT5Fetch {
+		openMT5 = func(ctx context.Context, cfg mt5.Config, opts mt5.SessionOptions) (MT5StreamSession, error) {
+			return mt5.OpenSession(ctx, cfg, opts)
+		}
+	}
+	engine := &Engine{
 		accounts:          service,
 		fetch:             fetch,
 		fetchMT5:          options.FetchMT5,
@@ -203,6 +225,25 @@ func New(service *accounts.Service, fetch Fetcher, options Options) *Engine {
 		health:            health,
 		metrics:           newCollectorMetrics(),
 	}
+	engine.streams = newStreamManager(engine, streamManagerConfig{
+		openMT4:           openMT4,
+		openMT5:           openMT5,
+		reconcileInterval: options.StreamReconcileInterval,
+		gracePeriod:       options.StreamGracePeriod,
+		tickThrottle:      options.StreamTickThrottle,
+		watchCheckPeriod:  options.StreamWatchCheckPeriod,
+		cooldowns:         options.StreamCooldowns,
+		now:               options.HealthNow,
+	})
+	return engine
+}
+
+// ActiveStreamCount reports the number of currently connected persistent sessions.
+func (e *Engine) ActiveStreamCount() int {
+	if e.streams == nil {
+		return 0
+	}
+	return e.streams.ActiveCount()
 }
 
 // Health exposes the endpoint health & circuit tracker for diagnostics and tests.
@@ -226,6 +267,9 @@ func (e *Engine) Run(parent context.Context) error {
 	defer func() {
 		if e.accounts != nil {
 			e.accounts.LiveHub().SetOnSubscriberChange(nil)
+		}
+		if e.streams != nil {
+			e.streams.StopAll()
 		}
 		cancel()
 		e.wg.Wait()
@@ -275,6 +319,9 @@ func (e *Engine) Wake() {
 }
 
 func (e *Engine) Cancel(id string) {
+	if e.streams != nil {
+		e.streams.Stop(id, "canceled")
+	}
 	e.mu.Lock()
 	if cancel := e.snapshotActive[id]; cancel != nil {
 		cancel()

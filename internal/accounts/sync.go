@@ -444,9 +444,6 @@ func (s *Service) PersistLiveSnapshot(ctx context.Context, spec LiveJobSpec, end
 			return err
 		}
 		interval := time.Duration(settings.SnapshotIntervalSeconds) * time.Second
-		if overrideInterval > 0 {
-			interval = overrideInterval
-		}
 		var blockedUntil int64
 		endpointChanged := collectionEndpointID(current) != endpointID
 		current.LastCollectionEndpointID = endpointID
@@ -559,6 +556,56 @@ func (s *Service) PersistLiveSnapshot(ctx context.Context, spec LiveJobSpec, end
 	}
 	s.Coalescer().RecordPersisted(persistedAccount, endpointID, snapshot, positions, isMT5)
 	return marketRest, nil
+}
+
+// FailLivePermanent records a terminal permanent error encountered by the
+// real-time streaming channel (such as ReadOnlyRequired or ServerRejected)
+// regardless of NextSyncAtMS, disabling further automatic retries cleanly.
+func (s *Service) FailLivePermanent(ctx context.Context, spec LiveJobSpec, endpointID string, failure Failure) error {
+	now := s.Now().UnixMilli()
+	err := s.Store.Write(ctx, storage.High, func(tx *gorm.DB) error {
+		var current storage.Account
+		if err := tx.First(&current, "id = ? AND removed_at_ms IS NULL", spec.Account.ID).Error; err != nil {
+			return err
+		}
+		if current.ConfigVersion != spec.Account.ConfigVersion || !current.SyncEnabled {
+			return nil
+		}
+		if endpointID == "" {
+			endpointID = collectionEndpointID(current)
+		}
+		code := failure.Code
+		op := failure.Operation
+		run := storage.SyncRun{
+			ID:                storage.NewID(),
+			AccountID:         current.ID,
+			ServerID:          current.ServerID,
+			EndpointID:        endpointID,
+			CredentialVersion: current.CredentialVersion,
+			ConfigVersion:     current.ConfigVersion,
+			Kind:              "snapshot",
+			State:             "failed",
+			DueAtMS:           now,
+			NotBeforeMS:       now,
+			StartedAtMS:       &now,
+			FinishedAtMS:      &now,
+			Attempt:           current.FailureCount + 1,
+			ErrorCode:         &code,
+			ErrorOperation:    &op,
+			RawStatus:         failure.Status,
+		}
+		if err := tx.Create(&run).Error; err != nil {
+			return err
+		}
+		return tx.Model(&current).Updates(map[string]any{
+			"sync_enabled":  false,
+			"failure_count": current.FailureCount + 1,
+		}).Error
+	})
+	if err == nil {
+		s.Coalescer().RecordFailure(spec.Account.ID)
+	}
+	return err
 }
 
 // BuildLiveState creates a LiveState payload from a freshly collected snapshot.

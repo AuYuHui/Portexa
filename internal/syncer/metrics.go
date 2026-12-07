@@ -26,6 +26,9 @@ type collectorMetrics struct {
 	hedgedWins         int64
 	cacheHits          int64
 	cacheMisses        int64
+	streamTicks        int64
+	streamTradeUpdates int64
+	streamDisconnects  int64
 	netErrClasses      map[string]int64
 	latenciesMS        []int64
 	lastSaturatedLogAt map[string]time.Time
@@ -93,6 +96,30 @@ func (m *collectorMetrics) recordNetErr(class string) {
 	m.mu.Unlock()
 }
 
+func (m *collectorMetrics) recordStreamTicks(n int64) {
+	if n <= 0 {
+		return
+	}
+	m.mu.Lock()
+	m.streamTicks += n
+	m.mu.Unlock()
+}
+
+func (m *collectorMetrics) recordStreamTradeUpdates(n int64) {
+	if n <= 0 {
+		return
+	}
+	m.mu.Lock()
+	m.streamTradeUpdates += n
+	m.mu.Unlock()
+}
+
+func (m *collectorMetrics) recordStreamDisconnect() {
+	m.mu.Lock()
+	m.streamDisconnects++
+	m.mu.Unlock()
+}
+
 func (m *collectorMetrics) allowRateLimited(store map[string]time.Time, key string, now time.Time, minGap time.Duration) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -118,9 +145,12 @@ type metricsSnapshot struct {
 	LivePersisted int64
 	LiveCoalesced int64
 	HedgedWins    int64
-	CacheHits     int64
-	CacheMisses   int64
-	NetErrClasses map[string]int64
+	CacheHits          int64
+	CacheMisses        int64
+	StreamTicks        int64
+	StreamTradeUpdates int64
+	StreamDisconnects  int64
+	NetErrClasses      map[string]int64
 	P50MS         int64
 	P95MS         int64
 }
@@ -143,9 +173,12 @@ func (m *collectorMetrics) drain() metricsSnapshot {
 		LivePersisted: m.livePersisted,
 		LiveCoalesced: m.liveCoalesced,
 		HedgedWins:    m.hedgedWins,
-		CacheHits:     m.cacheHits,
-		CacheMisses:   m.cacheMisses,
-		NetErrClasses: netClasses,
+		CacheHits:          m.cacheHits,
+		CacheMisses:        m.cacheMisses,
+		StreamTicks:        m.streamTicks,
+		StreamTradeUpdates: m.streamTradeUpdates,
+		StreamDisconnects:  m.streamDisconnects,
+		NetErrClasses:      netClasses,
 	}
 	if len(m.latenciesMS) > 0 {
 		sorted := append([]int64(nil), m.latenciesMS...)
@@ -161,6 +194,9 @@ func (m *collectorMetrics) drain() metricsSnapshot {
 	m.hedgedWins = 0
 	m.cacheHits = 0
 	m.cacheMisses = 0
+	m.streamTicks = 0
+	m.streamTradeUpdates = 0
+	m.streamDisconnects = 0
 	m.latenciesMS = m.latenciesMS[:0]
 	return snap
 }
@@ -196,8 +232,10 @@ func (e *Engine) emitMetricsSummary(now time.Time) {
 		watchedAccounts = len(hub.WatchedAccountIDs())
 		maxLagMS = hub.MaxFreshnessLagMS(now)
 	}
+	activeStreams := e.ActiveStreamCount()
 	// Avoid noisy summary logs when the collector is completely idle.
-	if snap.SuccessCount == 0 && snap.FailureCount == 0 && activeSubs == 0 {
+	if snap.SuccessCount == 0 && snap.FailureCount == 0 && activeSubs == 0 &&
+		activeStreams == 0 && snap.StreamTicks == 0 && snap.StreamTradeUpdates == 0 && snap.StreamDisconnects == 0 {
 		return
 	}
 	var walBytes int64
@@ -219,6 +257,10 @@ func (e *Engine) emitMetricsSummary(now time.Time) {
 		"max_freshness_lag_ms", maxLagMS,
 		"active_subscribers", activeSubs,
 		"watched_accounts", watchedAccounts,
+		"active_stream_sessions", activeStreams,
+		"stream_ticks", snap.StreamTicks,
+		"stream_trade_updates", snap.StreamTradeUpdates,
+		"stream_disconnects", snap.StreamDisconnects,
 		"open_circuits", e.health.OpenCount(),
 		"wal_bytes", walBytes,
 	}

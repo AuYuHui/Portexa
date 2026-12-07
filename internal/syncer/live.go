@@ -24,8 +24,11 @@ type liveSample struct {
 }
 
 func (e *Engine) onLiveSubscriberChange(accountID string, count int) {
-	e.mu.Lock()
 	if count > 0 {
+		if e.streams != nil {
+			e.streams.OnSubscriberActive(accountID)
+		}
+		e.mu.Lock()
 		if _, exists := e.liveWatch[accountID]; !exists {
 			e.liveWatch[accountID] = &liveWatchStatus{nextAt: time.Now()}
 			e.mu.Unlock()
@@ -37,6 +40,10 @@ func (e *Engine) onLiveSubscriberChange(accountID string, count int) {
 		e.Wake()
 		return
 	}
+	if e.streams != nil {
+		e.streams.OnSubscribersZero(accountID)
+	}
+	e.mu.Lock()
 	if _, exists := e.liveWatch[accountID]; exists {
 		delete(e.liveWatch, accountID)
 		if cancel := e.liveActive[accountID]; cancel != nil {
@@ -47,6 +54,21 @@ func (e *Engine) onLiveSubscriberChange(accountID string, count int) {
 		return
 	}
 	e.mu.Unlock()
+}
+
+func (e *Engine) fallbackToPolling(accountID string) {
+	if e.accounts == nil || e.accounts.LiveHub().SubscriberCount(accountID) == 0 {
+		return
+	}
+	e.mu.Lock()
+	st := e.liveWatch[accountID]
+	if st == nil {
+		st = &liveWatchStatus{}
+		e.liveWatch[accountID] = st
+	}
+	st.nextAt = time.Now()
+	e.mu.Unlock()
+	e.Wake()
 }
 
 func (e *Engine) hasWatchedAccounts() bool {
@@ -68,6 +90,27 @@ func (e *Engine) scheduleLive(ctx context.Context) {
 	for i, id := range watched {
 		if ctx.Err() != nil {
 			return
+		}
+		if e.streams != nil {
+			if e.streams.IsRunning(id) {
+				continue
+			}
+			if e.streams.CanStart(id, now) {
+				e.mu.Lock()
+				busy := e.liveActive[id] != nil || e.snapshotActive[id] != nil
+				created := false
+				if !busy && e.liveWatch[id] == nil {
+					e.liveWatch[id] = &liveWatchStatus{nextAt: now}
+					created = true
+				}
+				e.mu.Unlock()
+				if created {
+					e.logger.Info("live_watch_started", "account_id", id, "subscribers", e.accounts.LiveHub().SubscriberCount(id), "cadence_ms", e.liveInterval.Milliseconds())
+				}
+				if !busy && e.streams.TryStart(ctx, id) {
+					continue
+				}
+			}
 		}
 		e.mu.Lock()
 		st := e.liveWatch[id]
