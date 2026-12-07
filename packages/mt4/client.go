@@ -38,16 +38,23 @@ func Fetch(ctx context.Context, config Config, options Options) (Result, error) 
 	if options.HistoryWindowSeconds == 1 || (options.History == nil && options.HistoryWindowSeconds != 0) {
 		return Result{}, &Error{Code: InvalidConfig, Operation: "history", NetClass: NetErrOther}
 	}
+	conn, result, _, err := authenticateAndSync(ctx, config, options, sessionTimeout)
+	if conn != nil {
+		conn.close()
+	}
+	return result, err
+}
+
+func authenticateAndSync(ctx context.Context, config Config, options Options, timeout time.Duration) (*connection, Result, protocol.SessionResult, error) {
 	emit := func(event PhaseEvent) {
 		if options.OnPhase != nil {
 			options.OnPhase(event)
 		}
 	}
-	conn, err := open(ctx, config, true, options.OnPhase)
+	conn, err := openWithTimeout(ctx, config, true, timeout, options.OnPhase)
 	if err != nil {
-		return Result{}, err
+		return nil, Result{}, protocol.SessionResult{}, err
 	}
-	defer conn.close()
 	result := initialResult(conn.response)
 
 	authStarted := time.Now()
@@ -55,18 +62,18 @@ func Fetch(ctx context.Context, config Config, options Options) (Result, error) 
 	if err != nil {
 		classified := classifyError("authentication", result.ServerBuild, err)
 		emit(PhaseEvent{Phase: PhaseAuthentication, Duration: time.Since(authStarted), NetErrClass: NetErrorClass(classified), Err: classified})
-		return result, classified
+		return conn, result, protocol.SessionResult{}, classified
 	}
 	auth, _, err := protocol.AuthenticationPacket(conn.response, config.Login, device)
 	if err != nil {
 		classified := classifyError("authentication", result.ServerBuild, err)
 		emit(PhaseEvent{Phase: PhaseAuthentication, Duration: time.Since(authStarted), NetErrClass: NetErrorClass(classified), Err: classified})
-		return result, classified
+		return conn, result, protocol.SessionResult{}, classified
 	}
 	if _, err := io.Copy(conn.socket, bytes.NewReader(auth)); err != nil {
 		classified := conn.error("authentication", err)
 		emit(PhaseEvent{Phase: PhaseAuthentication, Duration: time.Since(authStarted), PayloadBytes: len(auth), NetErrClass: NetErrorClass(classified), Err: classified})
-		return result, classified
+		return conn, result, protocol.SessionResult{}, classified
 	}
 	emit(PhaseEvent{Phase: PhaseAuthentication, Duration: time.Since(authStarted), PayloadBytes: len(auth)})
 
@@ -74,13 +81,13 @@ func Fetch(ctx context.Context, config Config, options Options) (Result, error) 
 	if err := protocol.WriteCommand(conn.socket, &conn.response.Tx, []byte{0x10}); err != nil {
 		classified := conn.error("configuration", err)
 		emit(PhaseEvent{Phase: PhaseConfiguration, Duration: time.Since(cfgStarted), NetErrClass: NetErrorClass(classified), Err: classified})
-		return result, classified
+		return conn, result, protocol.SessionResult{}, classified
 	}
 	configuration, err := protocol.ReadServerConfiguration(conn.socket, &conn.response.Rx, config.Server)
 	if err != nil {
 		classified := conn.error("configuration", err)
 		emit(PhaseEvent{Phase: PhaseConfiguration, Duration: time.Since(cfgStarted), PayloadBytes: len(configuration.Data), NetErrClass: NetErrorClass(classified), Err: classified})
-		return result, classified
+		return conn, result, protocol.SessionResult{}, classified
 	}
 	emit(PhaseEvent{Phase: PhaseConfiguration, Duration: time.Since(cfgStarted), PayloadBytes: len(configuration.Data)})
 	result.Server = ServerInfo{configuration.Name, len(configuration.Data), configuration.AccessCount}
@@ -133,7 +140,7 @@ func Fetch(ctx context.Context, config Config, options Options) (Result, error) 
 		}
 	}
 	applySession(&result, session)
-	return result, conn.error("synchronization", err)
+	return conn, result, session, conn.error("synchronization", err)
 }
 
 type connection struct {
@@ -145,6 +152,10 @@ type connection struct {
 }
 
 func open(ctx context.Context, config Config, requireServer bool, onPhase func(PhaseEvent)) (*connection, error) {
+	return openWithTimeout(ctx, config, requireServer, sessionTimeout, onPhase)
+}
+
+func openWithTimeout(ctx context.Context, config Config, requireServer bool, timeout time.Duration, onPhase func(PhaseEvent)) (*connection, error) {
 	if config.PasswordType != InvestorPassword {
 		return nil, &Error{Code: ReadOnlyRequired, Operation: "config", NetClass: NetErrOther}
 	}
@@ -159,7 +170,10 @@ func open(ctx context.Context, config Config, requireServer bool, onPhase func(P
 	if splitErr != nil || net.ParseIP(host) == nil || portErr != nil || number < 1 || number > 65535 {
 		return nil, &Error{Code: InvalidConfig, Operation: "config", NetClass: NetErrOther, cause: errors.New("target must be an independently observed IP address and TCP port")}
 	}
-	ctx, cancel := context.WithTimeout(ctx, sessionTimeout)
+	if timeout <= 0 {
+		timeout = sessionTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	connectStarted := time.Now()
 	socket, err := (&net.Dialer{}).DialContext(ctx, "tcp", config.Address)
 	if err != nil {
@@ -233,6 +247,22 @@ func (c *connection) close() {
 	c.stop()
 	c.cancel()
 	_ = c.socket.Close()
+}
+
+// detachForStreaming releases the connect-phase timeout and context cancellation
+// hook while keeping the authenticated TCP socket open for long-lived streaming.
+func (c *connection) detachForStreaming() (net.Conn, protocol.InitialResponse, error) {
+	if !c.stop() {
+		c.cancel()
+		_ = c.socket.Close()
+		return nil, protocol.InitialResponse{}, c.error("connect", context.Canceled)
+	}
+	c.cancel()
+	if err := c.socket.SetDeadline(time.Time{}); err != nil {
+		_ = c.socket.Close()
+		return nil, protocol.InitialResponse{}, classifyError("stream", c.response.ServerBuild, err)
+	}
+	return c.socket, c.response, nil
 }
 
 func initialResult(response protocol.InitialResponse) Result {

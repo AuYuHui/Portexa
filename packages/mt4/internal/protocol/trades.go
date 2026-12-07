@@ -17,6 +17,7 @@ type TradeInfo struct {
 	VolumeHundredths                int32
 	Time20, Time40                  uint32
 	OpenPrice, ClosePrice           float64
+	ConvRate                        float64
 	MarginRate                      float64
 	Sl, Tp                          float64
 	Commission, Swap, Profit, Taxes float64
@@ -68,6 +69,7 @@ func ParseTradeRecords(data []byte) ([]TradeInfo, error) {
 		openPrice := math.Float64frombits(binary.LittleEndian.Uint64(item[0x28:0x30]))
 		sl := math.Float64frombits(binary.LittleEndian.Uint64(item[0x30:0x38]))
 		tp := math.Float64frombits(binary.LittleEndian.Uint64(item[0x38:0x40]))
+		convRate := math.Float64frombits(binary.LittleEndian.Uint64(item[0x50:0x58]))
 		commission := math.Float64frombits(binary.LittleEndian.Uint64(item[0x60:0x68]))
 		swap := math.Float64frombits(binary.LittleEndian.Uint64(item[0x70:0x78]))
 		closePrice := math.Float64frombits(binary.LittleEndian.Uint64(item[0x78:0x80]))
@@ -75,8 +77,9 @@ func ParseTradeRecords(data []byte) ([]TradeInfo, error) {
 		taxes := math.Float64frombits(binary.LittleEndian.Uint64(item[0x88:0x90]))
 		marginRate := math.Float64frombits(binary.LittleEndian.Uint64(item[0xc0:0xc8]))
 		if !finiteFloat64(openPrice) || !finiteFloat64(sl) || !finiteFloat64(tp) ||
-			!finiteFloat64(commission) || !finiteFloat64(swap) || !finiteFloat64(closePrice) ||
-			!finiteFloat64(profit) || !finiteFloat64(taxes) || !finiteFloat64(marginRate) {
+			!finiteFloat64(convRate) || !finiteFloat64(commission) || !finiteFloat64(swap) ||
+			!finiteFloat64(closePrice) || !finiteFloat64(profit) || !finiteFloat64(taxes) ||
+			!finiteFloat64(marginRate) {
 			return nil, errors.New("trade price or money field is not finite")
 		}
 
@@ -91,6 +94,7 @@ func ParseTradeRecords(data []byte) ([]TradeInfo, error) {
 			Time40:           time40,
 			OpenPrice:        openPrice,
 			ClosePrice:       closePrice,
+			ConvRate:         convRate,
 			MarginRate:       marginRate,
 			Sl:               sl,
 			Tp:               tp,
