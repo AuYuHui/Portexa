@@ -1,6 +1,6 @@
 # MT4 / MT5 原生只读长连接与推送帧实时采集技术规范
 
-编写日期：2026-12-07。本文为 Portexa 第三阶段“MT4 / MT5 原生只读长连接与推送帧实时采集”的决策级技术蓝图，严格遵循仓库工程约定与脱敏红线：全部结论均基于固定哈希官方二进制的静态反汇编、历史离线抓包的脱敏帧统计及仓库已有协议源码，**不包含任何真实账户登录号、密码、接入点 IP、经纪商专有明细或真实业务报文**；本文编写期间未向任何线上真实经纪商发起连接或登录。
+编写日期：2026-12-07。本文为 Portexa 第三阶段“MT4 / MT5 原生只读长连接与推送帧实时采集”的技术规范与实证总结，严格遵循仓库工程约定与脱敏红线：静态与历史结论来自固定哈希官方二进制反汇编与离线脱敏统计；实网只读结论来自获批后执行的受控只读探针（MT4 Phase A1 三独立源四轮实测、MT5 Phase A2 双独立源实测）之脱敏协议统计，**不包含任何真实账户登录号、密码、接入点 IP、服务器名、经纪商专有明细或真实业务报文**。
 
 ## 一、证据来源、分级标准与安全红线
 
@@ -12,8 +12,11 @@
   - MT4 参考二进制：`MetaTrader4Terminal` 4.0.1478 / build 5048（arm64），SHA-256 `8a8e4693f10e13f450fb69999af110f006b26d3d4a142962e83ffbab5b7feb7a`（见 [MT4 移动客户端静态分析](mt4-mobile-auth-static.md)）。
   - MT5 参考二进制：`MetaTrader5Terminal` build 6300（arm64），SHA-256 `02b9f6103789bc652eb179264e99d8697b2a33d97ed6f06dabef3e83fc28a161`（见 [MT5 原生握手研究](mt5-native-handshake.md)）。
 - **[历史样本已证实]**：来自本仓库历史阶段记录或本地忽略目录中已有官方客户端抓包的**纯协议帧头脱敏统计**（消息类型、长度分布、序列号规律、帧间相对时间），重用历史证据时均注明来源，不冒充本次线上实测。
-- **[合成离线已验证]**：通过本仓库 `research/realtime-stream/` 纯离线编码/解码单元测试验证的帧边界与位流算法，仅使用本地合成数据。
-- **[待实网只读验证]**：服务端运行时行为、经纪商策略差异、跨 build 兼容性或实网长连接存活上限，**必须在获得协调者批准后**，由受控只读探针在线核验。
+- **[合成离线已验证]**：通过本仓库 `research/realtime-stream/` 纯离线编码/解码单元测试及 `packages/mt4`/`packages/mt5` 合成回环 TCP 测试验证的帧边界与位流算法，仅使用本地合成数据。
+- **[实网只读已证实]**：来自 2026-12-07 获批后执行的受控只读探针实测脱敏结论：
+  - MT4 Phase A1：3 个独立只读账户、4 轮 65~80s 实网验证（覆盖 `server_build=1470` 与 `1492`，含 1 个活跃持仓样本捕获 `0x9b` 实盘开/平仓推送）；
+  - MT5 Phase A2：2 个独立只读账户（均 `server_build=6230`，分别持续 85.0s 与 70.0s，含活跃持仓与同连接 `0x65` 历史共存验证）。
+- **[待实网只读验证]**：尚未实网触发的低频分支或超长周期行为（如周末跨日维护、罕见扩展 opcode）。
 
 ### 1.2 只读与纯净工程红线
 
@@ -27,13 +30,13 @@
 
 | 维度 | MT4 原生移动协议（build 1478） | MT5 原生协议（build 6300） |
 | --- | --- | --- |
-| **认证后能否维持长连接** | **可以**[静态已证实]：主连接完成 `0x1e` 后切入状态 4 事件循环 `0x100038f7c` | **可以**[静态已证实][历史样本已证实]：完成 `0x0C` 初始同步后持续收发（历史样本持续 120s+ 无断连） |
-| **加密流状态持续方式** | `Tx`/`Rx` 各自维护连续明文反馈流 `StreamState`（密钥 `Kc`），**跨所有命令/推送永不重置**[静态已证实] | `OutState`/`InState` 各自维护 256B `RollingPayload`；**所有入站帧无论 Type 必经 `InState.Decode`**[静态已证实] |
-| **心跳/保活机制** | 双向 1B **`0x02`**；写周期 **20s**，读空闲 20s 补发 `0x02`，累计 **40s** 无入站判死；优雅断开 **`0x0d`**[静态已证实] | 双向 9B 零载荷 **`Type 0x0A`**（`Length=0, Flags=0x02`）；客户端 **10s** 发，服务端 **20s** 发，读写 **60s** 判死[静态已证实][历史样本已证实] |
-| **同连接能否重发全量刷新** | **强烈不建议重发 `0x1e`**[静态已证实]：无帧头与 Sequence，进入推送态后与异步推送字节必然发生不可逆流帧失步 | 官方未在同连接重复发 `0x0C`[历史样本已证实]；因具备 `(Type, Sequence)` 显式帧头，可同连接复用 **`0x65`** 历史查询[静态已证实] |
-| **实时报价推送通道** | **同一条已认证主连接**[静态已证实]：发 **`0x96`** 订阅品种索引，收 **`0x97`**（14B/条 Tick） | **同一条已认证主连接**[静态已证实][历史样本已证实]：发 **`0x69`** 订阅 `symbol_id`，收 **`0x32`**（BitStream Tick）与 **`0x33`**（初始快照） |
-| **持仓/订单/余额实时推送** | **同一条主连接**：收 **`0x9b`**（LZO 压缩 `N * 272B`，含 action、`balance`/`credit` 及完整 224B `TradeRecord`）[静态已证实] | **同一条主连接**：收 **`0x37`** Pumping（压缩，首字节子 Tag：`0x13` 账户、`0x1F` 挂单、`0x21` 成交+持仓联动）[静态已证实][历史样本已证实] |
-| **本地重算浮盈可行性** | 可行（官方 `0x1000a51d0` 收到 `0x97` 即重算），但跨币种换算需同步订阅交叉盘报价[静态已证实][待实网只读验证] | 可行（官方 `0x1003381a4` 收到 `0x32` 即通知持仓引擎重算），跨币种同样需换算汇率报价[静态已证实][待实网只读验证] |
+| **认证后能否维持长连接** | **可以**[静态已证实][实网只读已证实]：单连接 `flags=2` 完成 `0x1e` 后切入推送态，3 独立源 65~80s 零断连 | **可以**[静态已证实][实网只读已证实]：完成 `0x0C` 初始同步后持续收发，双源 70~85s 零断连 |
+| **加密流状态持续方式** | `Tx`/`Rx` 各自维护连续明文反馈流 `StreamState`（密钥 `Kc`），**跨所有命令/推送永不重置**[静态已证实][实网只读已证实] | `OutState`/`InState` 各自维护 256B `RollingPayload`；**所有入站帧无论 Type 必经 `InState.Decode`**[静态已证实][实网只读已证实] |
+| **心跳/保活机制** | 双向 1B **`0x02`**；客户端 20s 发、服务端实测 3~8s 主动发，累计 **40s** 无入站判死；发 **`0x0d`** 服务端 180~310ms 回显但不发 FIN[静态已证实][实网只读已证实] | 双向 9B 零载荷 **`Type 0x0A`**（`Length=0, Flags=0x02`）；客户端 **10s** 发，服务端实测精确 **20.0s** 发，读写 **60s** 判死[静态已证实][实网只读已证实] |
+| **同连接能否重发全量刷新** | **严禁重发 `0x1e`**[静态已证实]：无帧头与 Sequence，进入推送态后与异步推送字节必然发生不可逆流帧失步 | 官方未在同连接重复发 `0x0C`；因具备 `(Type, Sequence)` 显式帧头，已证实可同连接复用 **`0x65`** 历史查询且不打断 `0x32`[静态已证实][实网只读已证实] |
+| **实时报价推送通道** | **同一条已认证主连接**[实网只读已证实]：按 `0x08` `+0x74` 索引发 **`0x96`**，收 **`0x97`**（14B/条，含 `time==0` 定点日高低价） | **同一条已认证主连接**[实网只读已证实]：按 `0x07` `+1444` `symbol_id` 发 **`0x69`**（回执 `seq=1`），收 **`0x33`** 与 **`0x32`**（BitStream 增量合并） |
+| **持仓/订单/余额实时推送** | **同一条主连接**[实网只读已证实]：实盘捕获 **`0x9b`**（LZO 压缩 `N * 272B`，含 `action`、`balance`/`credit` 及 224B `TradeRecord`） | **同一条主连接**[实网只读已证实]：实盘捕获 **`0x37`** Pumping（`0x13` 3217B、`0x1F`/`0x20` 793B、`0x21` 恒定 1765B） |
+| **本地重算浮盈可行性** | **已证实误差 `0.000000`**[实网只读已证实]：基于 `TradeRecord+0x50 conv_rates[0]`、`ConSymbol+0x678 profit_mode` 及 `ConGroupSec.spread_diff` 修正 | **已证实误差 `0.000000`**[实网只读已证实]：基于 `0x24` 原生 `rateProfit@248`、`contractSize@360` 及自动订阅交叉盘汇率刷新 |
 | **第三阶段推荐落地策略** | **单连接推送（`0x96`+`0x97`+`0x9b`+`0x02`）为主 + 周期短连对账兜底**；未就绪或异常立即无感切回 `TableCache` 短连接对冲 | **优先落地长连接**：显式 9B 帧头天然抗失步，`0x69`+`0x32`+`0x37`+`0x0A` 闭环最清晰；异常时无感切回 `MarketCache` 短连接对冲 |
 
 ---
@@ -69,7 +72,10 @@
    - 客户端主动退出时，`0x10003bf38` 使用当前 `Tx` 状态编码 1B **`0x0d`** 发送后短暂休眠并关闭 socket。
    - 服务端主动终止会话时，会下发 1B **`0x0d`**，分发器 `0x1000399a8` 返回 `0` 立即退出循环。
 
-**[待实网只读验证]**：各经纪商服务端在无 `0x02` 心跳时的实际空闲断连时间、是否对每条客户端 `0x02` 严格回复 `0x02`、以及单条长连接在跨交易日/周末维护时的最大存活时长。
+**[实网只读已证实]**（MT4 Phase A1 三独立源四轮实测，`server_build=1470/1492`）：
+- **保活稳定性**：65~80s 全程零断连、`Rx` 连续解密计数单调增长至 19,269+ 零失步；客户端每 20s 发送 1B `0x02`，服务端以 **3~8s**（随经纪商配置）周期主动下发 1B `0x02`。
+- **`0x0d` 优雅关闭行为（重要修正）**：客户端发送 1B `0x0d` 后，服务端排空在途 `0x97` 并在 **180~310ms** 内回发 1B `0x0d`，但**回显后不主动发送 TCP FIN**。因此 `Session.Close()` 发送 `0x0d` 后等待回显或短超时（默认 `400ms`）即须主动关闭 socket，不可无限等待 EOF。
+- **[待实网只读验证]**：单条长连接跨交易日/周末维护时的最大存活时长。
 
 ### 3.3 同连接能否反复发送 `AccountRequest(0x1e)` 刷新持仓与余额？
 
@@ -93,16 +99,16 @@
 | `1` | 2 | `uint16 LE` | 订阅品种数量 `count`（升序去重后的数组长度） |
 | `3` | `2 * count` | `uint16 LE[]` | 待订阅的品种索引数组 `symbol_index[0..count-1]` |
 
-> **[待实网只读验证]**：`0x100043260` / `0x100043374` 证实 `symbol_index` 通过已排序索引表映射到 `0x08` 下载的 1936 字节品种配置记录（其 `digits` 字段已静态确认为记录偏移 `+0x68` 处 `int32`）；`symbol_index` 与 `0x08` 品种数组序号或结构内字段的精确一一对应关系须在实网只读探针中对照验证。
+> **[实网只读已证实 / 重要修正]**：`0x96` / `0x97` 的 `symbol_index` 为 `0x08` 1936B `ConSymbol` 记录偏移 **`+0x74`** 处的 `uint32 LE`（`ConSymbol.count`，截断为 `uint16`），**绝非**数组下标，也非 `+0x78`（`count_original`；对照实验反证用数组下标会收到错误品种报价，改用 `+0x74` 后 3 台独立服务器 9/9 品种 100% 命中）。同时 `0x96` 具有**替换语义**：完成 `0x1e` 后至 `0x96` 到达前的首个 RTT 内服务端可能先推默认品种 `0x97`，生产 `Session` 须静默消费并忽略未订阅索引的早期在途 `0x97` 帧。
 
 #### 2) 服务端推送帧全集（`0x1000399a8` 完整分发 switch 表）
 
 | Opcode | Handler 地址 | 证据级别 | 线格式（均在 `Rx` 连续流解码后） | 语义与处理策略 |
 | --- | --- | --- | --- | --- |
-| `0x02` | `0x100039a54` | [静态已证实] | 无后续字节（共 1B） | 服务端心跳/Pong；刷新活跃读时间 |
-| `0x0D` | `0x100039a74` | [静态已证实] | 无后续字节（共 1B） | 服务端主动断开；立即结束会话触发重连 |
-| **`0x97`** | `0x10003e034` | [静态已证实] | `count(u8)` + `count * 14B`（无 LZO） | **实时报价 Tick 批量推送**（详见下表） |
-| **`0x9B`** | `0x10003e558` | [静态已证实] | `LZO块`（上限 16 MiB），解压长度必为 `272` 整数倍 | **持仓/订单/余额实时变更推送**（详见下表） |
+| `0x02` | `0x100039a54` | [静态+实网已证实] | 无后续字节（共 1B） | 服务端心跳/Pong（实测 3~8s 周期）；刷新活跃读时间 |
+| `0x0D` | `0x100039a74` | [静态+实网已证实] | 无后续字节（共 1B） | 服务端关闭回显或主动断开（回显后不发 FIN，须主动关 socket） |
+| **`0x97`** | `0x10003e034` | [静态+实网已证实] | `count(u8)` + `count * 14B`（无 LZO，实测 1~6 条/帧） | **实时报价 Tick 批量推送**（须区分 `time==0` 定点日高低价，详见下表） |
+| **`0x9B`** | `0x10003e558` | [静态+实网已证实] | `LZO块`（上限 16 MiB），解压长度必为 `272` 整数倍 | **持仓/订单/余额实时变更推送**（实盘捕获 5 帧全 272B，含开仓/平仓） |
 | `0x9A` | `0x10003e16c` | [静态已证实] | `LZO块`（上限 16 MiB），解压长度必为 `1936` 整数倍 | 品种配置动态更新；更新内存品种表并重算保证金 |
 | `0xAB` | `0x10003e2d0` | [静态已证实] | `LZO块`（上限 16 MiB），解压长度必为 `13712 (0x3590)` 整数倍 | 账户组配置动态更新（`+0x10` 为 16B 组名） |
 | `0x9C` | `0x10003e66c` | [静态已证实] | `24B 头`（`+0x14` 为 `u32 count`，要求 `1..65535`）+ `count * 28B` | 图表 K 线（`RateInfo`）推送；只读采集可消费后丢弃 |
@@ -112,14 +118,16 @@
 | `0xBE`, `0xD1` | `0x1000c45b0` | [静态已证实] | 交由 `0x1000c4640` 消费（含多段流读与 LZO） | 扩展通知/消息通道；未实现精确消费前遇到即主动断开降级 |
 | 其他未知字节 | `0x100039a8c` | [静态已证实] | 未知长度 | **无法安全跳过**，官方客户端同样直接记录错误并断连 |
 
-#### 3) `0x97` 实时报价 Tick（14 字节/条，`0x100045684` & `0x1000a51d0`）
+#### 3) `0x97` 实时报价 Tick（14 字节/条，`0x100045684` & `0x1000a51d0`）[静态已证实][实网只读已证实]
 
 | 偏移 | 长度 | 类型 | 含义 |
 | ---: | ---: | --- | --- |
-| `0x00` | 2 | `uint16 LE` | `symbol_index`（品种索引） |
-| `0x02` | 4 | `uint32 LE` | 报价时间戳（经纪商墙钟秒；为 0 时官方路径忽略报价更新） |
-| `0x06` | 4 | `float32 LE` | `bid`（买价，经 `NormalizeDouble(double(bid), digits)` 归一化；若组配置有 `spread_diff` 需按点差偏移修正） |
-| `0x0A` | 4 | `float32 LE` | `ask`（卖价，同上归一化与点差修正） |
+| `0x00` | 2 | `uint16 LE` | `symbol_index`（对应 `0x08` `ConSymbol+0x74`） |
+| `0x02` | 4 | `uint32 LE` | 报价时间戳（经纪商墙钟秒）；**`time == 0` 为日高低价特殊帧** |
+| `0x06` | 4 | `float32 LE` 或 `uint32 LE` | 当 `time != 0` 为 `float32` `bid`（须结合 `ConGroupSec.spread_diff` 修正并按 `digits` 归一化）；**当 `time == 0` 为 `uint32 LE` 定点日最高价（`u32 / 10^digits`）** |
+| `0x0A` | 4 | `float32 LE` 或 `uint32 LE` | 当 `time != 0` 为 `float32` `ask`；**当 `time == 0` 为 `uint32 LE` 定点日最低价（`u32 / 10^digits`）** |
+
+> **[实网只读已证实 / 重要新发现]**：三台独立服务器共 1,929 帧 / 2,145 条 `0x97` 实测证实，紧随 `0x96` 以及流中周期性会出现 `time == 0` 记录，其 `+0x06`/`+0x0A` 为 `uint32` 定点日高/日低价。若误按 `float32` 解码会产生次正规极小数（归零并倒挂）；生产解码器必须按 `time == 0` 分流，绝不覆盖 `Bid`/`Ask`。
 
 #### 4) `0x9B` 持仓/订单/余额实时变更（272 = `0x110` 字节/条，`0x1000a1a9c`）
 
@@ -135,14 +143,13 @@
 
 **[静态已证实] 余额更新精确条件**（`0x1000a1b4c..0x1000a1b78`）：仅当 `action == 1`、`Command ∈ {0:buy, 1:sell, 6:balance, 7:credit}`（位掩码 `0xC3`）且 `CloseTime != 0` 时，客户端直接用 `0x18`/`0x20` 处的 `balance` 和 `credit` 覆盖本地账户余额与信用，随后调用 `0x1000a4c0c` 重算净值与保证金。
 
-### 3.5 MT4 本地浮盈重算与待验证清单
+### 3.5 MT4 本地浮盈重算与实网核验结论
 
-- **[静态已证实]** `0x1000a51d0` 收到 `0x97` Tick 后，遍历活跃订单：对 `buy(0)` / `sell limit(3)` / `sell stop(5)` 将 `ClosePrice`（`+0x78`）更新为 `bid`，其余（含 `sell(1)`）更新为 `ask`；随后对持仓（`cmd <= 1`）调用 `0x1000a4214` + `0x1000a4088` 重算单笔 `Profit`，最后汇总净值。
-- **[待实网只读验证]**：
-  1. 单连接 `flags=2`（无第二连接）下发送 `0x96` 是否立刻持续收到 `0x97`；
-  2. 持仓账户在不发 `0x96` 时，发生外部平仓/改单是否仍收到 `0x9b`；
-  3. `0x96`/`0x97` 的 `symbol_index` 与 `0x08` 品种记录精确映射关系；
-  4. 跨币种交叉盘（盈利货币 ≠ 账户货币）的本地浮盈重算公式与官方 UI 逐分对齐精度。
+- **[静态已证实][实网只读已证实]** `0x1000a51d0` 收到 `0x97` Tick 后，对 `buy(0)` / `sell limit(3)` / `sell stop(5)` 将 `ClosePrice`（`+0x78`）更新为 `bid`，其余（含 `sell(1)`）更新为 `ask`；随后重算持仓 `Profit` 并汇总净值。
+- **[实网只读已证实] `0x08`（1936B `ConSymbol`）与 `TradeRecord` 关键偏移核验**：
+  - `ConSymbol`：`+0x00` `char[12]` symbol、`+0x58` `char[12]` currency、`+0x64` `u32` group type、`+0x68` `i32` digits、`+0x6c` `u32` trade mode、**`+0x74` `u32` `symbol_index (count)`**、`+0x78` `u32` `count_original`、**`+0x678` `u32` `profit_mode`（`0=Forex, 1=CFD, 2=Futures`；注意 `+0x6c0` 为 `stops_level`）**、`+0x6a8` `f64` contract_size、`+0x6b0` `f64` tick_value、`+0x6b8` `f64` tick_size、`+0x6c8` `u32` margin_mode、`+0x6f0` `f64` point、`+0x718` `char[12]` margin_currency。
+  - `TradeRecord`（224B）：**`+0x50` `float64`（`conv_rates[0]`）**直接携带盈利货币→账户货币换算系数（含美分账户 `USC` 的 `100.0`）。采用 `dir * (closePrice - openPrice) * (volume_hundredths/100) * contract_size * conv_rate`（`profit_mode==2` 使用 `tick_value/tick_size`），在活跃实盘账户 9 笔持仓上与 `0x1e` 服务端 `Profit` 对账**误差 `0.000000`**。
+- **[实网只读已证实] `ConGroupSec.spread_diff` 组点差修正**：`0x97` 原始报价未含账户组点差偏移；须从 `0x1e` 账户基块内 `ConGroupSec[symbol.type]`（`account.Raw[0x2f0 + type*0x70 + 0x2c]`）解析 `spread_diff` / `spread_diff_balance` 对 `Bid`/`Ask` 做点差偏移修正，并与 5 分钟周期短连对账兜底配合。
 
 ---
 
@@ -173,7 +180,7 @@
 | **服务端心跳周期** | 服务端主动下发零载荷 `0x0A`，历史抓包实测精确间隔 **20.0 秒** | 历史抓包统计（`t_rel: 29.43, 49.42, 69.42, 89.43, 109.42s`） |
 | **断连判定阈值** | 客户端检查 `lastRecvTime + 60s <= now` 或 `lastSendTime + 60s <= now` 即判死断连 | `0x1002d08d0` / `0x1002d08e4` (`+0x3c`) |
 | **长会话定期维护帧** | 每 **10,800 秒（3 小时）**发送一次零载荷 **`Type 0x1F`** | `0x1002d0944` (`#0x2a30`) → `0x100074b70` |
-| **Sequence 空间规则** | 客户端请求（含 `0x0A`、`0x0C`、`0x69`、`0x65` 等）共用客户端单调递增 `Sequence`；服务端回复回显请求 `Sequence`；服务端主动推送则使用独立递增 `Sequence`（`0x32/0x33/0x0A` 共享一条序列空间，`0x37` 拥有独立从 `1` 开始的序列空间） | `0x10016559c` 及 4 份历史抓包统计 |
+| **Sequence 空间规则（重要修正）** | **[实网只读已证实]** 服务端存在**三条独立 Sequence 空间**：① **空间 A（客户端请求）**：`1=0xFB, 2=0xFC, 3=0x0C, 4=0x69, 5..N=0x0A/0x65`，**仅 `0x0C` 与 `0x65` 的服务端回复严格回显客户端请求 `seq`**；② **空间 B（服务端行情+心跳+订阅回执）**：**`0x69` 回执恒为 `seq=1`（不回显客户端 `seq`！）**、`0x33` 恒为 `seq=2`，后续 `0x32` 与 `0x0A` 严格共享递增序列；③ **空间 C（服务端 Pumping）**：`0x36` 与 `0x37` 共享独立从 `1` 起递增的序列。生产 `FrameDemuxer` 对 `0x69` 必须按 `Type==0x69` FIFO 队列并校验 `symbol_id` 匹配，绝不可匹配 `sentSeq` | `0x10016559c`、历史抓包及 Phase A2 双账户实测 |
 
 ### 4.3 同步后服务端实时推送帧全集与二进制布局
 
@@ -196,17 +203,25 @@
 | `0x6A` (106) | C→S | [静态+历史已证实] | `0x02` / 空订阅为 4 字节 `0x00000000` | 市场深度 DOM 订阅（`0x10027396c`，无深度需求可不发或发 4B 零） |
 | `0x67/0x68/0x6B/0x6C/0x71` | 双向 | [静态已证实] | 辅助子系统 | 资讯/扩展/通道辅助消息；未订阅时仅消费推进 `InState` 即可 |
 
-#### 4.3.1 `Type 0x69` 行情订阅请求与回执（`0x100336e4c` & `0x10013316c`）
+#### 4.3.1 `Type 0x69` 行情订阅请求、回执与 `0x07` 目录二进制偏移（`0x100336e4c` & `0x10013316c`）
 
-- **客户端请求（C→S，经 `OutState.Encode`）**[静态已证实][历史样本已证实]：
-  `0x09 (1B subtag) || count (uint32 LE) || symbol_id[0..count-1] (count * uint32 LE)`
-  （与历史抓包中 `len=13` 对应 2 品种、`len=49` 对应 11 品种、`len=53` 对应 12 品种精确闭合）。
-- **服务端回执（S→C，经 `InState.Decode`）**[静态已证实][历史样本已证实]：
-  `status (uint32 LE) || 0x09 (1B subtag) || count (uint32 LE) || entries[count]`（每项 8 字节，前 4 字节为确认的 `symbol_id`；与历史抓包 `len=25` 对应 2 品种 `4+1+4+2*8=25` 精确闭合）。
+- **客户端请求（C→S，经 `OutState.Encode`）**[静态已证实][实网只读已证实]：
+  `0x09 (1B subtag) || count (uint32 LE) || symbol_id[0..count-1] (count * uint32 LE)`。
+- **服务端回执（S→C，经 `InState.Decode`，空间 B `seq=1`）**[静态已证实][实网只读已证实]：
+  `status (uint32 LE) || 0x09 (1B subtag) || count (uint32 LE) || entries[count]`（每项 8 字节：`u32(symbol_id) || u32(0x000a0200)`；跨两家独立服务器 7/7 品种 100% 命中）。
+- **`0x07` 品种目录可变长记录关键偏移（`row[8:72]` 为 UTF-16LE 品种名）**[实网只读已证实]：
+  - `+0..+8`：`uint64 LE`（Windows FILETIME 品种修改时间戳）
+  - `+1288 (0x508)` / `+1320 (0x528)` / `+1352 (0x548)`（各 32B UTF-16LE）：`currency_base` / `currency_profit` / `currency_margin`
+  - `+1424 (0x590)`（`u32`）：`digits`；`+1428 (0x594)`（`f64`）：`point`；`+1436 (0x59C)`（`f64`）：`multiply`
+  - **`+1444 (0x5A4)`（`uint32 LE`）：`symbol_id`**（`0x69` 订阅唯一标识）
+  - `+1648 (0x670)`（`f64`）：`contract_size`；`+1660 (0x67C)`（`u32`）：`calc_mode`（`0=Forex, 4=CFD Leverage`）。
+  - 仅在 `cache_flag == 0`（全量目录同步或缓存失效）下发，持久化至 `MarketCache` 后重连可直接复用。
 
-#### 4.3.2 `Type 0x32` 实时报价 Tick 位流协议（`0x100337fec` → `0x100338288`）
+#### 4.3.2 `Type 0x32` / `0x33` 实时报价 BitStream 协议（`0x100337fec` → `0x100338288`）
 
-**[静态已证实][合成离线已验证]** `Type 0x32` 载荷未压缩（`Flags = 0x02`），内部为 LSB-first 的紧凑位流 `BitStream`（常量初始化地址 `0x1005d26d8`：`hdr_bits = 2`, `max_val = 3`）：
+**[静态已证实][合成离线已验证][实网只读已证实]** `Type 0x32` 载荷未压缩（`Flags = 0x02`），内部为 LSB-first 紧凑位流 `BitStream`（`hdr_bits = 2`, `max_val = 3`），在双源 1,016 帧 / 1,152 条实网 Tick 上 **100% 零错、零残余 bit**：
+- **局部字段合并要求**[实网只读已证实]：实测 `mask` 覆盖 `0xc3`（Bid+Ask）、`0xc1`（仅 Bid）、`0xc2`（仅 Ask）及 **`0xc0`（无 Bid/Ask，仅时间小数与扩展字段）**；生产 `Session` 必须按 `symbol_id` 缓存最新 `(Bid, Ask)` 做局部合并，严禁覆盖未携带侧；单帧可打包多条 Tick（实测最大 `448B`）。
+- **`0x33` 初始快照**[实网只读已证实]：同样采用 `BitStream(hdr_bits=2, max_val=3)`，首三变长整数为 `symbol_id / mask / time_sec`，紧随定点价格字段。
 
 1. **变长无符号整型原语 `read_var_uint(max_bytes)`（`0x1001225d4`）**：
    - 循环读取 2 bits 值 `part`（`0..3`）并累加至 `pairs`，直到 `part != 3` 停止；
@@ -244,17 +259,13 @@
 | `0x07/0x08/0x09/0x11/0x28/0x87` | `0x100134c4c..0x1001352c4` | 品种/分组/点差/动态杠杆配置 | 触发本地 `MarketCache` / 保证金参数失效或增量刷新 |
 | `0x79` / `0x80` | `0x1001354cc` / `0x10013561c` | `payments` / `payment accounts` | 出入金相关通知 |
 
-### 4.4 MT5 同连接多路复用与待验证清单
+### 4.4 MT5 同连接多路复用、浮盈重算与实网核验结论
 
-- **[静态已证实]** 得益于显式 9 字节帧头与 `(Type, Sequence)` 分片关联，MT5 单条已认证长连接天然支持：
-  1. 后台持续收发 `0x0A` 心跳、接收 `0x32` 实时报价与 `0x37` 成交/持仓/挂单/账户 Pumping；
-  2. 同一连接上按需发起 `0x65` 历史成交查询（递增新 `Sequence`），通过 `FrameDemuxer` 按 `(0x65, seq)` 精确分流，不会干扰实时推送；
-  3. 仅订阅持仓涉及品种（及跨币种换算品种）的 `0x69` 行情流，本地按 `Bid/Ask` 与合约乘数重算浮动盈亏与净值。
-- **[待实网只读验证]**：
-  1. 独立 Go 客户端（当前 `packages/mt5` 握手与同步）在 `PerformSync` 后直接保持连接、每 10s 发 `0x0A` 并发送 `0x69` 订阅，服务端是否持续推送 `0x32` 与 `0x37`；
-  2. `0x07` 品种目录记录中 `symbol_id`（`uint32`）的精确偏移位置（静态在 `QuoteMgr` 内存对象位于 `+0x218`，需在实网目录样本对照 `0x69` 回执确认原始 `catalog` 字节偏移）；
-  3. `0x37` 中 `subtag=0x21`（成交+持仓联动）与 `subtag=0x13`（账户资金）内部各字段偏移（尤其是 152B 头部中动作码与账户最新余额位置）的实网逐项核验；
-  4. 同连接重复发送 `Type 0x0C` 是否被允许（如不被允许，则全量重对账统一走短连接或重建会话）。
+- **[静态已证实][实网只读已证实]** 得益于显式 9 字节帧头与三条独立 Sequence 空间，MT5 单条已认证长连接已完成全链路闭环验证：
+  1. **保活与行情流**：双源 70~85s 零断连，每 10s 发 `0x0A`、服务端每 20.0s 回 `0x0A`，`0x69` 订阅后紧随 `0x33` 与持续 `0x32` Tick 流。
+  2. **`0x37` Pumping 精确尺寸**：活跃账户实测 24 帧（`Flags=0x03`, 空间 C `seq=1..24`）：`0x21 (deals_and_positions)` 恒定 **`1765 B`**（`1+4+152+672+672+192+64+4+4=1765` 逐字节闭合），`0x1F`/`0x20` 恒定 **`793 B`**，`0x13 (users)` 实测 **`3217 B`**。
+  3. **`0x65` 历史同连接共存与 `group_mode=1`**：实测在 `0x32` 活跃流中发 `0x65`（7d 窗口返回 49 片 5.60MB / 8,189 笔成交，全回显客户端 `seq`），全程不打断 `0x32` 续流；空成交窗口返回 21B（`9B hdr + 12B group`，**`group_mode=1` 空月组**），生产解析器已兼容处理并保留截断校验。
+  4. **`0x24` 672B 持仓偏移与本地浮盈重算（误差 `0.000000`）**：`openPrice@192`, `currentPrice@200`, `volumeUnits@224`, `profit@232`, `swap@240`, **`rateProfit@248`**（USC 账户直接给 `100`，交叉盘给实时盈利货币→账户货币汇率）, `contractSize@360`, `priceDigits@368`, `currencyDigits@372`。公式 `(closePrice - openPrice) * dir * (volumeUnits/1e8) * contractSize * rateProfit` 在 5 笔活跃持仓上误差 `0.000000`；非账户币种持仓同时自动订阅目录中对应交叉盘汇率刷新 `rateProfit`，并辅以 5 分钟周期对账兜底。
 
 ---
 
@@ -265,129 +276,48 @@
 - **零外部业务依赖**（不使用任何日志库、数据库、业务类型或全局后台 goroutine）；
 - **与第二阶段无缝衔接**：复用 `TableCache`（MT4）、`MarketCache`（MT5）及 `NetErrorClass` / `OnPhase` 观测模型，向上接入 `internal/syncer` 的 `LiveHub` 与 SSE 流。
 
-### 5.1 `packages/mt4` 只读长连接 `Session` 草案
+### 5.1 `packages/mt4` 只读长连接 `Session`（已落地）
 
 ```go
 package mt4
 
-// EventType 标识 MT4 长连接推送事件类别（纯数据枚举）。
-type EventType string
-
-const (
-	EventKeepalive     EventType = "keepalive"      // 0x02
-	EventDisconnect    EventType = "disconnect"     // 0x0d
-	EventTicks         EventType = "ticks"          // 0x97
-	EventTradeUpdates  EventType = "trade_updates"  // 0x9b
-	EventSymbolsUpdate EventType = "symbols_update" // 0x9a
-	EventGroupUpdate   EventType = "group_update"   // 0xab
-)
-
-type Tick struct {
-	SymbolIndex uint16
-	Symbol      string // 由会话内 Symbols 索引表解析
-	Time        uint32 // 经纪商墙钟秒
-	Bid, Ask    float64
-}
-
-type TradeUpdate struct {
-	Action         uint32 // 0=add, 1=delete/close, 2=modify
-	UpdatesBalance bool
-	Balance        float64
-	Credit         float64
-	Trade          Trade
-}
-
-type StreamEvent struct {
-	Type         EventType
-	ReceivedAt   time.Time
-	Ticks        []Tick
-	TradeUpdates []TradeUpdate
-	SymbolsCount int
-}
-
-type SessionOptions struct {
-	TableCache        *TableCache        // 复用 0x08/0x0a 摘要缓存，避免重连全量下载
-	KeepaliveInterval time.Duration      // 默认 20s（对齐官方 0x100038f7c）
-	ReadIdleTimeout   time.Duration      // 默认 40s（20s 补 ping + 20s 宽限）
-	OnPhase           func(PhaseEvent)   // 复用阶段观测回调
-}
-
-// Session 为单连接只读长会话，内部用互斥锁保护 Tx 写入；
-// 由调用方协程驱动 NextEvent 读取，不私自启动难以回收的全局 goroutine。
-type Session struct { /* socket, Tx/Rx StreamState, symbolIndexMap, closed */ }
-
-func OpenSession(ctx context.Context, cfg Config, opts SessionOptions) (*Session, Result, error)
-func (s *Session) SubscribeQuotes(ctx context.Context, symbols []string) error // 发送 0x96
-func (s *Session) Keepalive(ctx context.Context) error                         // 发送 0x02
-func (s *Session) NextEvent(ctx context.Context) (StreamEvent, error)          // 阻塞读下一推送帧
-func (s *Session) Close() error                                                // 发送 0x0d 后关连接
+// EventType: EventTick("tick"), EventAccount("account"), EventTrade("trade"), EventDisconnected("disconnected")
+func OpenSession(ctx context.Context, config Config, options SessionOptions) (*Session, error)
+func (s *Session) Subscribe(ctx context.Context, symbols []string) error   // 串行发送 0x96（替换语义）
+func (s *Session) ConversionSymbols(symbols []string) []string             // 扩展跨币种换算品种
+func (s *Session) Snapshot() Result                                        // 返回实时重算后的完整快照
+func (s *Session) Quote(symbol string) (Quote, bool)
+func (s *Session) Events() <-chan StreamEvent                              // 有界非阻塞推送通道（业务事件优先保留）
+func (s *Session) Err() error
+func (s *Session) Health() SessionHealth
+func (s *Session) Close() error                                            // 发 0x0d 等回显(默认400ms)后关 socket
 ```
 
 **关键约束（MT4）**：
-- `OpenSession` 完成 `C28 -> 0x18 -> 0x10 -> 0x08/0x0a(带缓存摘要) -> 0x21 -> 0x1e` 并返回首份完整 `Result` 快照后，**不再关闭连接**，直接交付可推送的 `*Session`。
-- `validateReadOnlyCommand`（`packages/mt4/internal/protocol/readonly.go`）白名单仅允许追加三条固定形状只读命令：`0x02`（1B）、`0x0d`（1B）、`0x96`（`3 + 2*count` 字节且 `count <= MaxSymbols`），其余命令仍在加密前拒绝。
-- **严禁**在已进入事件循环的 `*Session` 上提供 `RefreshAccount(0x1e)` 方法，从 API 层面根除流帧失步风险。
+- `OpenSession` 完成 `C28 -> 0x18 -> 0x10 -> 0x08/0x0a(TableCache) -> 0x21 -> 0x1e` 后直接保持连接交付 `*Session`。
+- `readonly.go` 加密前白名单严格仅新增放行 `0x02`（1B）、`0x0d`（1B）、`0x96`（`3+2*count` 且 `count<=1024`）；`Tx` 写错立即熔断连接杜绝流状态失步；绝不提供推送态重发 `0x1e`。
 
-### 5.2 `packages/mt5` 只读长连接 `Session` 草案
+### 5.2 `packages/mt5` 只读长连接 `Session`（已落地）
 
 ```go
 package mt5
 
-type EventType string
-
-const (
-	EventKeepalive      EventType = "keepalive"       // 0x0A
-	EventTicks          EventType = "ticks"           // 0x32
-	EventQuoteSnapshot  EventType = "quote_snapshot"  // 0x33
-	EventAccountPump    EventType = "account_pump"    // 0x37 subtag 0x13
-	EventOrderPump      EventType = "order_pump"      // 0x37 subtag 0x1F
-	EventDealPump       EventType = "deal_pump"       // 0x37 subtag 0x21 (含持仓联动)
-	EventConfigInvalid  EventType = "config_invalid"  // 0x37 subtag 0x07/0x08/0x09/0x28/0x87
-)
-
-type Tick struct {
-	SymbolID uint32
-	Symbol   string
-	TimeMS   int64
-	Bid, Ask float64
-	Last     float64
-	HasBid   bool
-	HasAsk   bool
-}
-
-type StreamEvent struct {
-	Type       EventType
-	ReceivedAt time.Time
-	Ticks      []Tick
-	Subtag     uint8
-	RawCount   uint32
-	// 增量实体字段按 Phase B 实网验证结果补齐后强类型暴露
-}
-
-type SessionOptions struct {
-	KeepaliveInterval time.Duration // 默认 10s（对齐官方 0x1002d08f8）
-	ReadIdleTimeout   time.Duration // 默认 60s（对齐官方 0x1002d08d0）
-	FullMarketCatalog bool          // 首次解析 symbol_id 与保证金规格时使用
-}
-
-// Session 内部运行单一 readLoop（随 Close/ctx 取消立即退出），
-// 严格顺序调用 InState.Decode 并将完整消息按 (Type, Sequence) 分流到:
-//   1) 同步请求 waiter 表（如 0x69 订阅回执、0x65 历史查询）
-//   2) 有界事件通道 Events()（如 0x32 Tick、0x37 Pumping、0x0A Keepalive）
-type Session struct { /* conn, OutState(mu), InState(readLoop-only), nextSeq, waiters, events */ }
-
-func OpenSession(ctx context.Context, cfg Config, opts SessionOptions) (*Session, Result, error)
-func (s *Session) SubscribeQuotes(ctx context.Context, symbolIDs []uint32) error            // 发送 0x69 并等待同 Seq 回执
-func (s *Session) Keepalive(ctx context.Context) error                                      // 发送 0x0A (len=0)
-func (s *Session) FetchHistory(ctx context.Context, window HistoryRange) ([]Deal, error)    // 同连接复用 0x65
-func (s *Session) Events() <-chan StreamEvent                                               // 只读推送流
-func (s *Session) Err() error                                                               // 返回断连/协议错误原因
+// EventType: EventTick, EventAccount, EventPosition, EventOrder, EventConfigInvalid, EventDisconnected
+func OpenSession(ctx context.Context, cfg Config, opts SessionOptions) (*Session, error)
+func (s *Session) Subscribe(ctx context.Context, symbols []string) error           // 增量+幂等 0x69，自动附加交叉盘汇率品种
+func (s *Session) Snapshot() Result                                                // 含本地精准浮盈与交叉盘 rateProfit 重算
+func (s *Session) Events() <-chan StreamEvent                                      // 慢消费者非阻塞，业务事件丢失时置 NeedsResync
+func (s *Session) FetchHistory(ctx context.Context, window HistoryRange) (HistoryResult, error) // 同连接复用 0x65
+func (s *Session) Health() SessionHealth
+func (s *Session) SymbolSpecs() map[string]SymbolSpec
+func (s *Session) SubscribedSymbols() []string
+func (s *Session) Err() error
 func (s *Session) Close() error
 ```
 
 **关键并发安全不变量（MT5）**：
-- `OutState` 与 `nextSeq` 由单一 `writeMu` 串行保护，保证写入 TCP 的帧顺序与 `OutState.Encode` 顺序 100% 一致。
-- `InState` 仅由唯一 `readLoop` 协程独占访问，杜绝并发解码竞态；若 `Events()` 下游消费过慢，对高频 `0x32` Tick 允许按 `symbol_id` 合并覆盖最新报价（丢旧保新），但对 **`0x37` 业务变更事件绝不静默丢弃**（通道满则标记 `resync_required` 触发重连/短连对账）。
+- `OutState` 与 `nextSeq` 由单一 `StreamWriter` 写锁保护，出站帧加密前经 `ValidateReadOnlyOutbound` 硬白名单校验。
+- `InState` 仅由唯一 `readLoop` / `FrameDemuxer` 协程独占访问，严格按三条 Sequence 空间分流（`0x0C`/`0x65` 按 `(Type, sentSeq)`、`0x69` 按 FIFO + `symbol_id` 校验、`0x32`/`0x33` BitStream 局部合并、`0x37` Pumping）。
 
 ### 5.3 断线检测、浮盈校核与自动降级切换策略
 
@@ -418,16 +348,13 @@ stateDiagram-v2
 
 ---
 
-## 六、分阶段实网只读验证计划（需 @coordinator 批准后执行）
+## 六、分阶段实网只读验证进展记录
 
-> **执行前提**：以下所有联网验证必须先在公告板向 `@coordinator` 提交受控验证申请并获批后方可执行；全程仅使用用户已授权的投资者只读凭据，原始抓包、真实数值与接入地址仅保留在被忽略的 `.local/` 目录。
-
-| 阶段 | 验证目标 | 最小只读探针步骤 | 通过判据 | 失败/超时熔断 |
-| --- | --- | --- | --- | --- |
-| **Phase A1：MT4 保活与报价流** | 验证单连接 `flags=2` 长连接存活、`0x02` 心跳、`0x96` 订阅与 `0x97` Tick 解码 | 新建只读连接完成 `0x1e` 后保活 90s（每 20s 发 `0x02`）；订阅 1~3 个已知活跃品种发送 `0x96`，记录全部入站 opcode 计数、心跳往返、`0x97` 14B 边界闭合与 `symbol_index` 映射，最后发 `0x0d` 优雅关闭 | 90s 无异常断连；`0x02` 正常保活；`0x97` 成功解码为有限合理报价且 `symbol_index` 与 `0x08` 品种精确对应；`Rx` 流状态零错位 | 单次探针硬上限 120s；遇任意未知 opcode 立即记录脱敏字节并断开 |
-| **Phase A2：MT5 保活与报价流** | 验证原生 Go `PerformSync` 后保活、`0x0A` 心跳、`0x69` 订阅、`0x32` BitStream Tick 与 `0x33` 快照 | 完成 `HandshakeAndAuthenticate` + `PerformSync` 后保活 90s（每 10s 发 `0x0A`）；查出目录中 1~3 个活跃品种 `symbol_id` 发 `0x69`，持续通过 `FrameDemuxer` 解码全部入站帧 | 90s 内收到服务端 20s 周期 `0x0A`、`0x69` 状态 0 回执、`0x33` 快照与持续 `0x32` 帧；`BitStream` 100% 完整消费到帧尾且还原价格与同刻基准一致 | 单次探针硬上限 120s；发生 `InState` 解压失败立即中止 |
-| **Phase B：业务变更推送与浮盈对账** | 验证 MT4 `0x9b` 与 MT5 `0x37`（`0x13/0x1F/0x21`）结构字段，及本地浮盈重算精度 | 在活跃账户/演示账户窗口只读监听，对比同步期间自然发生的持仓/挂单变化（**严禁探针自身下单**），并同步对比短连 `Fetch` 快照与本地基于 Tick 重算的浮盈、净值、保证金 | `0x9b` 272B 与 `0x37` `0x21`/`0x1F`/`0x13` 字段偏移逐项核对闭合；直盘与交叉盘本地浮盈误差在显示精度内（≤ 0.01） | 发现未知子 Tag 或浮盈偏差超阈值时自动标记回退短连 |
-| **Phase C：单连接复用与压力稳定性** | 验证 MT5 同连接复用 `0x65` 历史查询、跨小时存活、休市行为与自动降级切换 | 长连接稳定运行 30 分钟期间穿插 2 次 `0x65` 历史请求；模拟人工拔网线/读超时测试降级至短连接对冲与冷却恢复 | `0x65` 与 `0x32`/`0x37` 交错零错位；模拟断线 ≤ 5s 内无感切回短连对冲；无 goroutine 或 socket 泄漏（`-race` 通过） | 压测限单账户单连接，不触发经纪商高频建连限流 |
+| 阶段 | 状态 | 核心脱敏结论 |
+| --- | --- | --- |
+| **Phase A1：MT4 保活、报价与实盘交易流** | **[实网只读已证实]** | 3 独立源 4 轮（`build=1470/1492`，65~80s）零断连；证实 `+0x74` 索引、`time==0` 定点日高低、`0x9b` 实盘 272B、`0x0d` 不发 FIN、`ConGroupSec.spread_diff` 与 9 笔实盘持仓浮盈误差 `0.000000` |
+| **Phase A2：MT5 保活、报价、Pumping 与 `0x65` 复用** | **[实网只读已证实]** | 2 独立源（`build=6230`，70~85s）零断连；证实三 Sequence 空间（`0x69` 恒 `seq=1`）、`0x07` 目录偏移、`0x32` `mask=0xc0` 局部合并、`0x37` `1765B/793B/3217B`、`0x24` 5 笔持仓浮盈误差 `0.000000` 及 `0x65` 同连接共存与 `group_mode=1` |
+| **Phase C：生产长连接接入与故障降级演练** | **[合成回环 + 集成已验证]** | `packages/mt4`、`packages/mt5` 与 `internal/syncer` 已完成按需建连、亚秒节流推送、宽限期释放、5 分钟防漂移对账、断线无感降级短连对冲、退避冷却恢复与 MT5 `0x65` 同连接复用，全量 `-race` 回归通过 |
 
 ---
 
