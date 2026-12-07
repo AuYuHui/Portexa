@@ -17,7 +17,7 @@ const (
 	SymbolDigitsOffset         = 0x68
 	SymbolTradeModeOffset      = 0x6c
 	SymbolIndexOffset          = 0x74 // ConSymbol.count (u32 -> u16); NOT array index or +0x78.
-	SymbolProfitModeOffset     = 0x678
+	SymbolProfitModeOffset     = 0x654 // ConSymbol.profit_mode (0=Forex, 1=CFD, 2=Futures); +0x678 is spread.
 	SymbolContractSizeOffset   = 0x6a8
 	SymbolTickValueOffset      = 0x6b0
 	SymbolTickSizeOffset       = 0x6b8

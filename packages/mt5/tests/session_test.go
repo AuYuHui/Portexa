@@ -666,6 +666,35 @@ func TestSessionFloatingPnLUSDUSCCrossCurrency(t *testing.T) {
 			t.Fatalf("expected closed position removed (no ghost), got %+v", ev.Snapshot.Positions)
 		}
 	})
+
+	// Subtest 5: Standard USD account with USDJPY and unpopulated RateProfit=1.0
+	// must NOT falsely trigger 100x cent scaling (1.0 / (1/160.672) = 160.672).
+	t.Run("USD_USDJPY_IdentityRateProfitDoesNotFalseScale100x", func(t *testing.T) {
+		specs := []mt5.SymbolSpec{
+			{Symbol: "USDJPY", SymbolID: 431, Digits: 3, Point: 0.001, Multiply: 1000, ContractSize: 100000, CalcMode: 0, CurrencyBase: "USD", CurrencyProfit: "JPY", CurrencyMargin: "USD"},
+		}
+		positions := []mt5.Position{
+			{ID: 8001, Identifier: 8001, NativeTicket: 8001, Symbol: "USDJPY", Side: 1, Digits: 3, VolumeUnits: 3_000_000, OpenPrice: 160.737, CurrentPrice: 160.737, RateProfit: 1.0, ContractSize: 100000.0, CurrencyDigits: 2},
+		}
+		srv := newMockMT5Server(t, login, pass, "USD", 514.32, specs, positions)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		sess, err := mt5.OpenSession(ctx, srv.cfg(), mt5.SessionOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		if err := sess.Subscribe(ctx, []string{"USDJPY"}); err != nil {
+			t.Fatal(err)
+		}
+		_ = srv.sendTicksSpaceB([]protocol.TickRecord{
+			{SymbolID: 431, TimeSec: 1765000500, TimeMS: 1765000500000, Mask: 0xC3, HasBid: true, HasAsk: true, BidRaw: 160661, AskRaw: 160672},
+		})
+		ev := waitEvent(t, sess.Events(), mt5.EventTick)
+		if math.Abs(ev.Snapshot.Positions[0].Profit-1.21) > 1e-6 {
+			t.Fatalf("USDJPY profit = %v, want 1.21 (rateProfit=%v)", ev.Snapshot.Positions[0].Profit, ev.Snapshot.Positions[0].RateProfit)
+		}
+	})
 }
 
 func TestSessionKeepaliveMaintenanceAndReadTimeout(t *testing.T) {

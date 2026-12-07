@@ -491,10 +491,14 @@ func inferCentScale(centScale, rawRate, existingRate float64) float64 {
 	if centScale != 1.0 || rawRate <= 0 || existingRate <= 0 {
 		return centScale
 	}
+	// Reject unpopulated identity rateProfit == 1.0 on low-rate pairs (e.g. JPY/USD ~0.0062).
+	if existingRate == 1.0 && rawRate < 0.05 {
+		return 1.0
+	}
 	// Some cent brokers leave AccountRecord.Currency empty or "USD" while
 	// reporting cent-scaled RateProfit (100x). Preserve the 100x scale.
 	ratio := existingRate / rawRate
-	if ratio >= 50.0 && ratio <= 200.0 {
+	if ratio >= 85.0 && ratio <= 115.0 {
 		return 100.0
 	}
 	return 1.0

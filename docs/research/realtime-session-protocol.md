@@ -36,7 +36,7 @@
 | **同连接能否重发全量刷新** | **严禁重发 `0x1e`**[静态已证实]：无帧头与 Sequence，进入推送态后与异步推送字节必然发生不可逆流帧失步 | 官方未在同连接重复发 `0x0C`；因具备 `(Type, Sequence)` 显式帧头，已证实可同连接复用 **`0x65`** 历史查询且不打断 `0x32`[静态已证实][实网只读已证实] |
 | **实时报价推送通道** | **同一条已认证主连接**[实网只读已证实]：按 `0x08` `+0x74` 索引发 **`0x96`**，收 **`0x97`**（14B/条，含 `time==0` 定点日高低价） | **同一条已认证主连接**[实网只读已证实]：按 `0x07` `+1444` `symbol_id` 发 **`0x69`**（回执 `seq=1`），收 **`0x33`** 与 **`0x32`**（BitStream 增量合并） |
 | **持仓/订单/余额实时推送** | **同一条主连接**[实网只读已证实]：实盘捕获 **`0x9b`**（LZO 压缩 `N * 272B`，含 `action`、`balance`/`credit` 及 224B `TradeRecord`） | **同一条主连接**[实网只读已证实]：实盘捕获 **`0x37`** Pumping（`0x13` 3217B、`0x1F`/`0x20` 793B、`0x21` 恒定 1765B） |
-| **本地重算浮盈可行性** | **已证实误差 `0.000000`**[实网只读已证实]：基于 `TradeRecord+0x50 conv_rates[0]`、`ConSymbol+0x678 profit_mode` 及 `ConGroupSec.spread_diff` 修正 | **已证实误差 `0.000000`**[实网只读已证实]：基于 `0x24` 原生 `rateProfit@248`、`contractSize@360` 及自动订阅交叉盘汇率刷新 |
+| **本地重算浮盈可行性** | **已证实误差 `0.000000`**[静态+实网只读已证实]：基于 `ConSymbol+0x654 profit_mode`（`+0x678` 为 `spread`）、品种货币换算规则及 `ConGroupSec.spread_diff` 修正 | **已证实误差 `0.000000`**[实网只读已证实]：基于 `0x24` 原生 `rateProfit@240`、`contractSize@360` 及自动订阅交叉盘汇率刷新 |
 | **第三阶段推荐落地策略** | **单连接推送（`0x96`+`0x97`+`0x9b`+`0x02`）为主 + 周期短连对账兜底**；未就绪或异常立即无感切回 `TableCache` 短连接对冲 | **优先落地长连接**：显式 9B 帧头天然抗失步，`0x69`+`0x32`+`0x37`+`0x0A` 闭环最清晰；异常时无感切回 `MarketCache` 短连接对冲 |
 
 ---
@@ -147,7 +147,7 @@
 
 - **[静态已证实][实网只读已证实]** `0x1000a51d0` 收到 `0x97` Tick 后，对 `buy(0)` / `sell limit(3)` / `sell stop(5)` 将 `ClosePrice`（`+0x78`）更新为 `bid`，其余（含 `sell(1)`）更新为 `ask`；随后重算持仓 `Profit` 并汇总净值。
 - **[实网只读已证实] `0x08`（1936B `ConSymbol`）与 `TradeRecord` 关键偏移核验**：
-  - `ConSymbol`：`+0x00` `char[12]` symbol、`+0x58` `char[12]` currency、`+0x64` `u32` group type、`+0x68` `i32` digits、`+0x6c` `u32` trade mode、**`+0x74` `u32` `symbol_index (count)`**、`+0x78` `u32` `count_original`、**`+0x678` `u32` `profit_mode`（`0=Forex, 1=CFD, 2=Futures`；注意 `+0x6c0` 为 `stops_level`）**、`+0x6a8` `f64` contract_size、`+0x6b0` `f64` tick_value、`+0x6b8` `f64` tick_size、`+0x6c8` `u32` margin_mode、`+0x6f0` `f64` point、`+0x718` `char[12]` margin_currency。
+  - `ConSymbol`：`+0x00` `char[12]` symbol、`+0x58` `char[12]` currency（CFD/Futures 盈利币种）、`+0x64` `u32` group type、`+0x68` `i32` digits、`+0x6c` `u32` trade mode、**`+0x74` `u32` `symbol_index (count)`**、`+0x78` `u32` `count_original`、**`+0x654` `u32` `profit_mode`（`0=Forex, 1=CFD, 2=Futures`，由 `0x1000a40b0`/`0x1000a4288` 静态证实；注意 `+0x678` 为 `spread`、`+0x6c0` 为 `stops_level`）**、`+0x6a8` `f64` contract_size、`+0x6b0` `f64` tick_value、`+0x6b8` `f64` tick_size、`+0x6c8` `u32` margin_mode、`+0x6f0` `f64` point、`+0x718` `char[12]` margin_currency。
   - `TradeRecord`（224B）：**`+0x50` `float64`（`conv_rates[0]`）**直接携带盈利货币→账户货币换算系数（含美分账户 `USC` 的 `100.0`）。采用 `dir * (closePrice - openPrice) * (volume_hundredths/100) * contract_size * conv_rate`（`profit_mode==2` 使用 `tick_value/tick_size`），在活跃实盘账户 9 笔持仓上与 `0x1e` 服务端 `Profit` 对账**误差 `0.000000`**。
 - **[实网只读已证实] `ConGroupSec.spread_diff` 组点差修正**：`0x97` 原始报价未含账户组点差偏移；须从 `0x1e` 账户基块内 `ConGroupSec[symbol.type]`（`account.Raw[0x2f0 + type*0x70 + 0x2c]`）解析 `spread_diff` / `spread_diff_balance` 对 `Bid`/`Ask` 做点差偏移修正，并与 5 分钟周期短连对账兜底配合。
 
