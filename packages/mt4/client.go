@@ -18,7 +18,7 @@ const sessionTimeout = 20 * time.Second
 // Probe opens a fresh connection and decodes the first server response only.
 // The initial packet already contains password-derived material.
 func Probe(ctx context.Context, config Config) (Result, error) {
-	conn, err := open(ctx, config, false)
+	conn, err := open(ctx, config, false, nil)
 	if err != nil {
 		return Result{}, err
 	}
@@ -32,43 +32,105 @@ func Probe(ctx context.Context, config Config) (Result, error) {
 func Fetch(ctx context.Context, config Config, options Options) (Result, error) {
 	if options.History != nil {
 		if _, err := protocol.HistoryRequest(options.History.Start, options.History.End); err != nil {
-			return Result{}, &Error{Code: InvalidConfig, Operation: "history", cause: err}
+			return Result{}, &Error{Code: InvalidConfig, Operation: "history", NetClass: NetErrOther, cause: err}
 		}
 	}
 	if options.HistoryWindowSeconds == 1 || (options.History == nil && options.HistoryWindowSeconds != 0) {
-		return Result{}, &Error{Code: InvalidConfig, Operation: "history"}
+		return Result{}, &Error{Code: InvalidConfig, Operation: "history", NetClass: NetErrOther}
 	}
-	conn, err := open(ctx, config, true)
+	emit := func(event PhaseEvent) {
+		if options.OnPhase != nil {
+			options.OnPhase(event)
+		}
+	}
+	conn, err := open(ctx, config, true, options.OnPhase)
 	if err != nil {
 		return Result{}, err
 	}
 	defer conn.close()
 	result := initialResult(conn.response)
+
+	authStarted := time.Now()
 	device, err := protocol.DefaultDeviceInfo()
 	if err != nil {
-		return result, classifyError("authentication", result.ServerBuild, err)
+		classified := classifyError("authentication", result.ServerBuild, err)
+		emit(PhaseEvent{Phase: PhaseAuthentication, Duration: time.Since(authStarted), NetErrClass: NetErrorClass(classified), Err: classified})
+		return result, classified
 	}
 	auth, _, err := protocol.AuthenticationPacket(conn.response, config.Login, device)
 	if err != nil {
-		return result, classifyError("authentication", result.ServerBuild, err)
+		classified := classifyError("authentication", result.ServerBuild, err)
+		emit(PhaseEvent{Phase: PhaseAuthentication, Duration: time.Since(authStarted), NetErrClass: NetErrorClass(classified), Err: classified})
+		return result, classified
 	}
 	if _, err := io.Copy(conn.socket, bytes.NewReader(auth)); err != nil {
-		return result, conn.error("authentication", err)
+		classified := conn.error("authentication", err)
+		emit(PhaseEvent{Phase: PhaseAuthentication, Duration: time.Since(authStarted), PayloadBytes: len(auth), NetErrClass: NetErrorClass(classified), Err: classified})
+		return result, classified
 	}
+	emit(PhaseEvent{Phase: PhaseAuthentication, Duration: time.Since(authStarted), PayloadBytes: len(auth)})
+
+	cfgStarted := time.Now()
 	if err := protocol.WriteCommand(conn.socket, &conn.response.Tx, []byte{0x10}); err != nil {
-		return result, conn.error("configuration", err)
+		classified := conn.error("configuration", err)
+		emit(PhaseEvent{Phase: PhaseConfiguration, Duration: time.Since(cfgStarted), NetErrClass: NetErrorClass(classified), Err: classified})
+		return result, classified
 	}
 	configuration, err := protocol.ReadServerConfiguration(conn.socket, &conn.response.Rx, config.Server)
 	if err != nil {
-		return result, conn.error("configuration", err)
+		classified := conn.error("configuration", err)
+		emit(PhaseEvent{Phase: PhaseConfiguration, Duration: time.Since(cfgStarted), PayloadBytes: len(configuration.Data), NetErrClass: NetErrorClass(classified), Err: classified})
+		return result, classified
 	}
+	emit(PhaseEvent{Phase: PhaseConfiguration, Duration: time.Since(cfgStarted), PayloadBytes: len(configuration.Data)})
 	result.Server = ServerInfo{configuration.Name, len(configuration.Data), configuration.AccessCount}
 	result.SessionConfirmed = true
+
 	var start, end uint32
 	if options.History != nil {
 		start, end = options.History.Start, options.History.End
 	}
-	session, err := protocol.ReadLiveAccount(conn.socket, &conn.response, start, end, options.HistoryWindowSeconds)
+	cachedSymbols, symbolsDigest, cachedGroups, groupsDigest := options.TableCache.snapshot()
+	sessionOpts := protocol.SessionOptions{
+		HistoryStart:  start,
+		HistoryEnd:    end,
+		HistoryWindow: options.HistoryWindowSeconds,
+		SymbolsDigest: symbolsDigest,
+		CachedSymbols: cachedSymbols,
+		GroupsDigest:  groupsDigest,
+		CachedGroups:  cachedGroups,
+	}
+	if options.OnPhase != nil {
+		sessionOpts.OnPhase = func(timing protocol.PhaseTiming) {
+			var classified error
+			if timing.Err != nil {
+				classified = conn.error(timing.Operation, timing.Err)
+			}
+			emit(PhaseEvent{
+				Phase:        Phase(timing.Operation),
+				Duration:     timing.Duration,
+				CacheHit:     timing.CacheHit,
+				PayloadBytes: timing.PayloadBytes,
+				NetErrClass:  NetErrorClass(classified),
+				Err:          classified,
+			})
+		}
+	}
+	session, err := protocol.ReadLiveAccountWithOptions(conn.socket, &conn.response, sessionOpts)
+	if options.TableCache != nil {
+		if session.Symbols.Status == 0 && len(session.Symbols.Data) > 0 {
+			_ = options.TableCache.SetSymbols(session.Symbols.Data)
+		}
+		if session.Groups.Status == 0 && len(session.Groups.Data) > 0 {
+			_ = options.TableCache.SetGroups(session.Groups.Data)
+		}
+		var opErr *protocol.OperationError
+		if err != nil && errors.As(err, &opErr) && opErr.Operation == string(PhaseMargin) && session.Symbols.CacheHit {
+			// Invalidate cached symbols if margin lookup failed against cached data so
+			// the next Fetch requests a fresh table.
+			options.TableCache.clearSymbols()
+		}
+	}
 	applySession(&result, session)
 	return result, conn.error("synchronization", err)
 }
@@ -81,30 +143,45 @@ type connection struct {
 	stop     func() bool
 }
 
-func open(ctx context.Context, config Config, requireServer bool) (*connection, error) {
+func open(ctx context.Context, config Config, requireServer bool, onPhase func(PhaseEvent)) (*connection, error) {
 	if config.PasswordType != InvestorPassword {
-		return nil, &Error{Code: ReadOnlyRequired, Operation: "config"}
+		return nil, &Error{Code: ReadOnlyRequired, Operation: "config", NetClass: NetErrOther}
 	}
 	if config.Login == 0 || len(config.Password) < 1 || len(config.Password) > 16 || strings.ContainsRune(config.Password, 0) {
-		return nil, &Error{Code: InvalidConfig, Operation: "config", cause: errors.New("login and a password of 1 to 16 bytes are required")}
+		return nil, &Error{Code: InvalidConfig, Operation: "config", NetClass: NetErrOther, cause: errors.New("login and a password of 1 to 16 bytes are required")}
 	}
 	if requireServer && config.Server == "" {
-		return nil, &Error{Code: InvalidConfig, Operation: "config", cause: errors.New("a verified server display name is required")}
+		return nil, &Error{Code: InvalidConfig, Operation: "config", NetClass: NetErrOther, cause: errors.New("a verified server display name is required")}
 	}
 	host, port, splitErr := net.SplitHostPort(config.Address)
 	number, portErr := strconv.Atoi(port)
 	if splitErr != nil || net.ParseIP(host) == nil || portErr != nil || number < 1 || number > 65535 {
-		return nil, &Error{Code: InvalidConfig, Operation: "config", cause: errors.New("target must be an independently observed IP address and TCP port")}
+		return nil, &Error{Code: InvalidConfig, Operation: "config", NetClass: NetErrOther, cause: errors.New("target must be an independently observed IP address and TCP port")}
 	}
 	ctx, cancel := context.WithTimeout(ctx, sessionTimeout)
+	connectStarted := time.Now()
 	socket, err := (&net.Dialer{}).DialContext(ctx, "tcp", config.Address)
 	if err != nil {
+		ctxErr := ctx.Err()
 		cancel()
-		return nil, classifyError("connect", 0, err)
+		classified := classifyErrorWithRaw("connect", 0, err, err, ctxErr)
+		if onPhase != nil {
+			onPhase(PhaseEvent{
+				Phase:       PhaseConnect,
+				Duration:    time.Since(connectStarted),
+				NetErrClass: NetErrorClass(classified),
+				Err:         classified,
+			})
+		}
+		return nil, classified
+	}
+	if onPhase != nil {
+		onPhase(PhaseEvent{Phase: PhaseConnect, Duration: time.Since(connectStarted)})
 	}
 	conn := &connection{socket: socket, ctx: ctx, cancel: cancel}
 	conn.stop = context.AfterFunc(ctx, func() { _ = socket.Close() })
 	deadline, _ := ctx.Deadline()
+	initialStarted := time.Now()
 	if err = socket.SetDeadline(deadline); err == nil {
 		_, err = io.Copy(socket, bytes.NewReader(protocol.InitialPacket(config.Login, config.Password, 0)))
 	}
@@ -112,22 +189,43 @@ func open(ctx context.Context, config Config, requireServer bool) (*connection, 
 		conn.response, err = protocol.ReadInitial(socket, config.Login, config.Password)
 	}
 	if err != nil {
-		err = conn.error("initial", err)
+		classified := conn.error("initial", err)
+		if onPhase != nil {
+			onPhase(PhaseEvent{
+				Phase:        PhaseInitial,
+				Duration:     time.Since(initialStarted),
+				PayloadBytes: conn.response.ResponseBytes,
+				NetErrClass:  NetErrorClass(classified),
+				Err:          classified,
+			})
+		}
 		conn.close()
-		return nil, err
+		return nil, classified
+	}
+	if onPhase != nil {
+		onPhase(PhaseEvent{
+			Phase:        PhaseInitial,
+			Duration:     time.Since(initialStarted),
+			PayloadBytes: conn.response.ResponseBytes,
+		})
 	}
 	return conn, nil
 }
 
 func (c *connection) error(operation string, err error) error {
+	if err == nil {
+		return nil
+	}
 	var phase *protocol.OperationError
 	if errors.As(err, &phase) {
 		operation = phase.Operation
 	}
-	if err != nil && c.ctx.Err() != nil {
-		err = c.ctx.Err()
+	rawErr := err
+	ctxErr := c.ctx.Err()
+	if ctxErr != nil {
+		err = ctxErr
 	}
-	return classifyError(operation, c.response.ServerBuild, err)
+	return classifyErrorWithRaw(operation, c.response.ServerBuild, err, rawErr, ctxErr)
 }
 
 func (c *connection) close() {
@@ -160,9 +258,9 @@ func applySession(result *Result, session protocol.SessionResult) {
 	for _, interval := range session.HistoryCovered {
 		result.HistoryCovered = append(result.HistoryCovered, HistoryRange{Start: interval.Start, End: interval.End})
 	}
-	result.Symbols = Table{session.Symbols.Status, session.Symbols.Count}
-	result.Groups = Table{session.Groups.Status, session.Groups.Count}
-	result.Optional = Table{session.Auxiliary.Status, session.Auxiliary.Count}
+	result.Symbols = Table{Status: session.Symbols.Status, Count: session.Symbols.Count, CacheHit: session.Symbols.CacheHit}
+	result.Groups = Table{Status: session.Groups.Status, Count: session.Groups.Count, CacheHit: session.Groups.CacheHit}
+	result.Optional = Table{Status: session.Auxiliary.Status, Count: session.Auxiliary.Count}
 }
 
 func trades(values []protocol.TradeInfo) []Trade {

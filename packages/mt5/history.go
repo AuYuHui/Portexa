@@ -2,7 +2,6 @@ package mt5
 
 import (
 	"context"
-	"errors"
 	"net"
 	"strconv"
 	"time"
@@ -28,27 +27,64 @@ const (
 	HistoryDeals       HistoryPhase = "deals"
 )
 
+// HistoryPhaseEvent carries structured redacted telemetry for one FetchHistoryWithOptions phase.
+type HistoryPhaseEvent struct {
+	Phase        HistoryPhase
+	Duration     time.Duration
+	PayloadBytes int
+	DealsCount   int
+	NetErrClass  NetErrClass
+	Detail       string
+	Err          error
+}
+
 type HistoryOptions struct {
 	// SetupTimeout covers TCP, authentication and account synchronization.
 	// A zero value uses the caller's deadline for the entire request.
 	SetupTimeout time.Duration
 	OnPhase      func(HistoryPhase, time.Duration, error)
+	// OnPhaseEvent optionally receives structured redacted phase telemetry
+	// including payload bytes, deal count, and fine-grained error diagnostics.
+	OnPhaseEvent func(HistoryPhaseEvent)
 }
 
 type HistoryError struct {
-	Phase HistoryPhase
-	Err   error
+	Phase       HistoryPhase
+	NetErrClass NetErrClass
+	Detail      string
+	Err         error
 }
 
-func (e *HistoryError) Error() string { return "mt5 history " + string(e.Phase) + ": " + e.Err.Error() }
+func (e *HistoryError) Error() string {
+	return "mt5 history " + string(e.Phase) + ": " + e.Err.Error()
+}
 func (e *HistoryError) Unwrap() error { return e.Err }
 
-func (options HistoryOptions) finishPhase(phase HistoryPhase, started time.Time, err error) error {
+func (options HistoryOptions) finishPhase(phase HistoryPhase, started time.Time, payloadBytes, dealsCount int, err error) error {
+	duration := time.Since(started)
+	netClass := NetErrorClass(err)
+	detail := ErrorDetail(err)
 	if options.OnPhase != nil {
-		options.OnPhase(phase, time.Since(started), err)
+		options.OnPhase(phase, duration, err)
+	}
+	if options.OnPhaseEvent != nil {
+		options.OnPhaseEvent(HistoryPhaseEvent{
+			Phase:        phase,
+			Duration:     duration,
+			PayloadBytes: payloadBytes,
+			DealsCount:   dealsCount,
+			NetErrClass:  netClass,
+			Detail:       detail,
+			Err:          err,
+		})
 	}
 	if err != nil {
-		return &HistoryError{Phase: phase, Err: err}
+		return &HistoryError{
+			Phase:       phase,
+			NetErrClass: netClass,
+			Detail:      detail,
+			Err:         err,
+		}
 	}
 	return nil
 }
@@ -70,7 +106,10 @@ func FetchHistoryWithOptions(ctx context.Context, cfg Config, window HistoryRang
 	d := net.Dialer{Timeout: 20 * time.Second}
 	started := time.Now()
 	conn, err := d.DialContext(setupCtx, "tcp", target)
-	if err = options.finishPhase(HistoryConnect, started, err); err != nil {
+	if err != nil {
+		err = classifyDialError(setupCtx, err)
+	}
+	if err = options.finishPhase(HistoryConnect, started, 0, 0, err); err != nil {
 		return HistoryResult{}, err
 	}
 	defer conn.Close()
@@ -81,11 +120,19 @@ func FetchHistoryWithOptions(ctx context.Context, cfg Config, window HistoryRang
 	if options.SetupTimeout > 0 {
 		deadline, _ := setupCtx.Deadline()
 		if err = conn.SetDeadline(deadline); err != nil {
-			return HistoryResult{}, options.finishPhase(HistoryHandshake, started, sessionProtocolError(setupCtx, err))
+			return HistoryResult{}, options.finishPhase(HistoryHandshake, started, 0, 0, sessionProtocolErrorForPhase(setupCtx, string(HistoryHandshake), err))
+		}
+	} else if deadline, ok := ctx.Deadline(); ok {
+		if err = conn.SetDeadline(deadline); err != nil {
+			return HistoryResult{}, options.finishPhase(HistoryHandshake, started, 0, 0, sessionProtocolErrorForPhase(setupCtx, string(HistoryHandshake), err))
 		}
 	}
 	session, err := protocol.HandshakeAndAuthenticate(conn, conn, cfg.Login, cfg.Password)
-	if err = options.finishPhase(HistoryHandshake, started, sessionProtocolError(setupCtx, err)); err != nil {
+	handshakeBytes := 0
+	if session != nil {
+		handshakeBytes = session.HandshakeBytes
+	}
+	if err = options.finishPhase(HistoryHandshake, started, handshakeBytes, 0, sessionProtocolErrorForPhase(setupCtx, string(HistoryHandshake), err)); err != nil {
 		return HistoryResult{}, err
 	}
 
@@ -96,17 +143,25 @@ func FetchHistoryWithOptions(ctx context.Context, cfg Config, window HistoryRang
 	}
 	started = time.Now()
 	syncRes, err := protocol.PerformSync(conn, conn, session, cfg.Login, syncOpts)
-	err = sessionProtocolError(setupCtx, err)
-	if err == nil && options.SetupTimeout > 0 {
-		err = conn.SetDeadline(time.Time{})
+	syncBytes := 0
+	if syncRes != nil {
+		syncBytes = syncRes.PayloadBytes
 	}
-	if err = options.finishPhase(HistoryAccountSync, started, err); err != nil {
+	err = sessionProtocolErrorForPhase(setupCtx, string(HistoryAccountSync), err)
+	if err == nil && options.SetupTimeout > 0 {
+		if deadline, ok := ctx.Deadline(); ok {
+			err = sessionProtocolErrorForPhase(ctx, string(HistoryAccountSync), conn.SetDeadline(deadline))
+		} else {
+			err = sessionProtocolErrorForPhase(setupCtx, string(HistoryAccountSync), conn.SetDeadline(time.Time{}))
+		}
+	}
+	if err = options.finishPhase(HistoryAccountSync, started, syncBytes, 0, err); err != nil {
 		return HistoryResult{}, err
 	}
 
 	started = time.Now()
-	dealRecords, err := protocol.FetchHistoryDeals(conn, session.OutState, session.InState, 4, cfg.Login, window.Start, window.End)
-	if err = options.finishPhase(HistoryDeals, started, sessionProtocolError(ctx, err)); err != nil {
+	dealsRes, err := protocol.FetchHistoryDealsWithStats(conn, session.OutState, session.InState, 4, cfg.Login, window.Start, window.End)
+	if err = options.finishPhase(HistoryDeals, started, dealsRes.PayloadBytes, len(dealsRes.Deals), sessionProtocolErrorForPhase(ctx, string(HistoryDeals), err)); err != nil {
 		return HistoryResult{}, err
 	}
 
@@ -121,7 +176,7 @@ func FetchHistoryWithOptions(ctx context.Context, cfg Config, window HistoryRang
 		},
 	}
 
-	for _, d := range dealRecords {
+	for _, d := range dealsRes.Deals {
 		res.Deals = append(res.Deals, Deal{
 			Ticket:      d.Ticket,
 			Order:       d.Order,
@@ -144,15 +199,4 @@ func FetchHistoryWithOptions(ctx context.Context, cfg Config, window HistoryRang
 	}
 
 	return res, nil
-}
-
-func sessionProtocolError(ctx context.Context, err error) error {
-	if cause := ctx.Err(); cause != nil {
-		return cause
-	}
-	var network net.Error
-	if errors.As(err, &network) && network.Timeout() {
-		return err
-	}
-	return mapProtocolError(err)
 }

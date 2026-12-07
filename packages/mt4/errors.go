@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
+	"syscall"
 
 	"portexa/mt4/internal/protocol"
 )
@@ -33,18 +35,50 @@ type Error struct {
 	Operation   string
 	ServerBuild uint16
 	Status      byte
+	NetClass    NetErrClass
 	cause       error
 }
 
 func (e *Error) Error() string { return "mt4 " + e.Operation + ": " + string(e.Code) }
 func (e *Error) Unwrap() error { return e.cause }
 
+// NetErrorClass returns a redacted classification of the underlying transport
+// or protocol error. It returns NetErrNone ("") for nil errors.
+func NetErrorClass(err error) NetErrClass {
+	if err == nil {
+		return NetErrNone
+	}
+	var failure *Error
+	if errors.As(err, &failure) {
+		if failure.NetClass != NetErrNone {
+			return failure.NetClass
+		}
+		switch failure.Code {
+		case ServerRejected:
+			return NetErrStatusRejected
+		case InvalidResponse, UnsupportedBuild, UnsupportedProtocol, ResourceLimit:
+			return NetErrProtocolParse
+		}
+		if failure.cause != nil {
+			return classifyNetError(failure.Operation, failure.cause, nil)
+		}
+		return NetErrOther
+	}
+	return classifyNetError("", err, nil)
+}
+
 func classifyError(operation string, build uint16, err error) error {
+	return classifyErrorWithRaw(operation, build, err, err, nil)
+}
+
+func classifyErrorWithRaw(operation string, build uint16, err error, rawErr error, ctxErr error) error {
 	if err == nil {
 		return nil
 	}
 	var phase *protocol.OperationError
-	if errors.As(err, &phase) {
+	if errors.As(rawErr, &phase) {
+		operation = phase.Operation
+	} else if errors.As(err, &phase) {
 		operation = phase.Operation
 	}
 	failure := &Error{Code: InvalidResponse, Operation: operation, ServerBuild: build, cause: err}
@@ -71,5 +105,63 @@ func classifyError(operation string, build uint16, err error) error {
 	case errors.As(err, &socket), errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, net.ErrClosed):
 		failure.Code = ConnectionFailed
 	}
+	failure.NetClass = classifyNetError(operation, rawErr, ctxErr)
+	if failure.NetClass == NetErrOther && (failure.Code == InvalidResponse || failure.Code == UnsupportedBuild || failure.Code == UnsupportedProtocol || failure.Code == ResourceLimit) {
+		failure.NetClass = NetErrProtocolParse
+	}
 	return failure
+}
+
+func classifyNetError(operation string, err error, ctxErr error) NetErrClass {
+	if err == nil {
+		return NetErrNone
+	}
+	var status *protocol.StatusError
+	if errors.As(err, &status) {
+		return NetErrStatusRejected
+	}
+	var opErr *net.OpError
+	hasOp := errors.As(err, &opErr)
+	var netErr net.Error
+	isTimeout := errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, os.ErrDeadlineExceeded) ||
+		(errors.As(err, &netErr) && netErr.Timeout()) ||
+		errors.Is(ctxErr, context.DeadlineExceeded)
+	if isTimeout {
+		if (hasOp && opErr.Op == "dial") || operation == string(PhaseConnect) {
+			return NetErrDialTimeout
+		}
+		if (hasOp && opErr.Op == "write") || operation == string(PhaseAuthentication) {
+			return NetErrWriteTimeout
+		}
+		return NetErrReadTimeout
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(ctxErr, context.Canceled) {
+		return NetErrOther
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return NetErrConnRefused
+	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNABORTED) {
+		return NetErrConnReset
+	}
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return NetErrUnexpectedEOF
+	}
+	if errors.Is(err, io.EOF) {
+		return NetErrEOF
+	}
+	if errors.Is(err, net.ErrClosed) {
+		return NetErrConnReset
+	}
+	if errors.Is(err, protocol.ErrUnsupportedBuild) ||
+		errors.Is(err, protocol.ErrUnsupportedProtocol) ||
+		errors.Is(err, protocol.ErrResourceLimit) ||
+		errors.Is(err, protocol.ErrReadOnlyCommand) {
+		return NetErrProtocolParse
+	}
+	if hasOp {
+		return NetErrOther
+	}
+	return NetErrOther
 }

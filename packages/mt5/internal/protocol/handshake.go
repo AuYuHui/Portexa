@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
-	"fmt"
 	"io"
 )
 
@@ -20,16 +19,17 @@ const (
 )
 
 type AuthSession struct {
-	ServerBuild uint16
-	Challenge   [16]byte
-	ServerProof [32]byte
-	TableSeed   [256]byte
-	Extension28 []byte
-	Digest      [32]byte
-	Table       [256]byte
-	ClientChal  [16]byte
-	OutState    *RollingPayload
-	InState     *RollingPayload
+	ServerBuild    uint16
+	Challenge      [16]byte
+	ServerProof    [32]byte
+	TableSeed      [256]byte
+	Extension28    []byte
+	Digest         [32]byte
+	Table          [256]byte
+	ClientChal     [16]byte
+	OutState       *RollingPayload
+	InState        *RollingPayload
+	HandshakeBytes int
 }
 
 func HandshakeAndAuthenticate(r io.Reader, w io.Writer, login uint64, password string) (*AuthSession, error) {
@@ -78,7 +78,7 @@ func HandshakeAndAuthenticate(r io.Reader, w io.Writer, login uint64, password s
 		return nil, err
 	}
 	if hdr.Type != TypeExtendedHello || hdr.Sequence != 1 {
-		return nil, ErrProtocolMismatch
+		return nil, &ParseDetailError{Reason: "hello_reply_mismatch", Err: ErrProtocolMismatch}
 	}
 	chalPayload, err := ReadFramePayload(r, hdr.Length)
 	if err != nil {
@@ -86,11 +86,11 @@ func HandshakeAndAuthenticate(r io.Reader, w io.Writer, login uint64, password s
 	}
 	plainChal := BootstrapTransform(chalPayload, false)
 	if len(plainChal) < 30 {
-		return nil, ErrTruncatedFrame
+		return nil, &ParseDetailError{Reason: "challenge_truncated", Err: ErrTruncatedFrame}
 	}
 	serverBuild := binary.LittleEndian.Uint16(plainChal[12:14])
 	if serverBuild < MinimumBuild {
-		return nil, fmt.Errorf("unsupported server build %d", serverBuild)
+		return nil, &ParseDetailError{Reason: "unsupported_build", Err: ErrProtocolMismatch}
 	}
 	var serverChal [16]byte
 	copy(serverChal[:], plainChal[14:30])
@@ -138,7 +138,7 @@ func HandshakeAndAuthenticate(r io.Reader, w io.Writer, login uint64, password s
 		return nil, err
 	}
 	if hdr.Type != TypeAuthProof || hdr.Sequence != 2 {
-		return nil, ErrProtocolMismatch
+		return nil, &ParseDetailError{Reason: "auth_reply_mismatch", Err: ErrProtocolMismatch}
 	}
 	replyPayload, err := ReadFramePayload(r, hdr.Length)
 	if err != nil {
@@ -146,7 +146,7 @@ func HandshakeAndAuthenticate(r io.Reader, w io.Writer, login uint64, password s
 	}
 	plainReply := BootstrapTransform(replyPayload, false)
 	if len(plainReply) < 980 {
-		return nil, ErrTruncatedFrame
+		return nil, &ParseDetailError{Reason: "auth_reply_truncated", Err: ErrTruncatedFrame}
 	}
 
 	// Verify server proof: SHA-256(digest + client_challenge)
@@ -185,15 +185,16 @@ func HandshakeAndAuthenticate(r io.Reader, w io.Writer, login uint64, password s
 	}
 
 	session := &AuthSession{
-		ServerBuild: serverBuild,
-		Challenge:   serverChal,
-		TableSeed:   tableSeed,
-		Extension28: ext28,
-		Digest:      digest,
-		Table:       table,
-		ClientChal:  clientChal,
-		OutState:    NewRollingPayload(table),
-		InState:     NewRollingPayload(table),
+		ServerBuild:    serverBuild,
+		Challenge:      serverChal,
+		TableSeed:      tableSeed,
+		Extension28:    ext28,
+		Digest:         digest,
+		Table:          table,
+		ClientChal:     clientChal,
+		OutState:       NewRollingPayload(table),
+		InState:        NewRollingPayload(table),
+		HandshakeBytes: len(chalPayload) + len(replyPayload),
 	}
 	copy(session.ServerProof[:], actualProof)
 	return session, nil

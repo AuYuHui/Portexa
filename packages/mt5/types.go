@@ -1,5 +1,55 @@
 package mt5
 
+import "time"
+
+// CatalogMode describes how the MT5 symbol catalog was synchronized for a snapshot.
+type CatalogMode string
+
+const (
+	CatalogModeCached          CatalogMode = "cached"
+	CatalogModeFull            CatalogMode = "full"
+	CatalogModeFallbackCompact CatalogMode = "fallback_compact"
+)
+
+// SnapshotPhase identifies one stage of a FetchWithOptions execution.
+type SnapshotPhase string
+
+const (
+	SnapshotConnect     SnapshotPhase = "connect"
+	SnapshotHandshake   SnapshotPhase = "handshake"
+	SnapshotAccountSync SnapshotPhase = "account_sync"
+)
+
+// SnapshotPhaseEvent carries pure redacted diagnostic metadata for a snapshot phase.
+type SnapshotPhaseEvent struct {
+	Phase          SnapshotPhase
+	Duration       time.Duration
+	CatalogMode    CatalogMode
+	PayloadBytes   int
+	PositionsCount int
+	NetErrClass    NetErrClass
+	Detail         string
+	Err            error
+}
+
+// SnapshotOptions configures optional catalog caching and phase telemetry for FetchWithOptions.
+type SnapshotOptions struct {
+	// Cache optionally holds a reusable thread-safe market catalog descriptor
+	// and parsed margin specifications across snapshots for the same server.
+	Cache *MarketCache
+	// MarketCache optionally supplies a raw catalog cache descriptor override.
+	// When non-empty, it takes precedence over Config.MarketCache.
+	MarketCache []byte
+	// FullCatalog optionally overrides automatic catalog mode selection.
+	// True forces a full catalog sync; false forces compact/cached mode.
+	FullCatalog *bool
+	// DisableFallback prevents retrying with a compact catalog if a full catalog
+	// sync fails due to peer close or frame size limits.
+	DisableFallback bool
+	// OnPhase optionally receives redacted timing and diagnostic phase events.
+	OnPhase func(SnapshotPhaseEvent)
+}
+
 type Account struct {
 	Server          string
 	Currency        string
@@ -35,7 +85,10 @@ type PendingOrder struct {
 }
 
 type Result struct {
-	Account   Account
-	Positions []Position
-	Orders    []PendingOrder
+	Account      Account
+	Positions    []Position
+	Orders       []PendingOrder
+	CatalogMode  CatalogMode
+	MarketCache  []byte
+	PayloadBytes int
 }

@@ -27,13 +27,21 @@ const (
 const initialHex = "004714291ffa26eb14561c277f01d2ab76e382e7e5d57f4602b6fc275f01f2ab16a382e7e5355f4602d61ce7bf01d26b36a382a7a555bf4602f63ce7df01326b166382a7a575dfc6e179013049098ffc90be7c7f0f8e50b9bbd9dd880a6afda7142a1962c9384015d2e40c0c26ec8ec2"
 
 type Options struct {
-	Authenticate  bool
-	History       bool
-	Build         uint16
-	InitialStatus byte
-	HistoryPages  []HistoryPage
-	HistoryBounds [][2]uint32
-	AccountTail   []byte
+	Authenticate          bool
+	History               bool
+	Build                 uint16
+	InitialStatus         byte
+	HistoryPages          []HistoryPage
+	HistoryBounds         [][2]uint32
+	AccountTail           []byte
+	ExpectedSymbolsDigest *[16]byte
+	ExpectedGroupsDigest  *[16]byte
+	SymbolsUnchanged      bool
+	SymbolsPayload        []byte
+	GroupsPayload         []byte
+	GroupsUnchanged       bool
+	TablesStatus          byte
+	DisconnectOnTables    bool
 }
 
 type HistoryPage struct {
@@ -133,16 +141,39 @@ func serve(conn net.Conn, options Options) error {
 	}
 	for _, command := range []byte{0x08, 0x0a} {
 		request, err := read(17)
-		if err != nil || request[0] != command || !bytes.Equal(request[1:], make([]byte, 16)) {
+		if err != nil || request[0] != command {
 			return fmt.Errorf("invalid table request 0x%02x: %w", command, err)
 		}
+		var expectedDigest [16]byte
+		if command == 0x08 && options.ExpectedSymbolsDigest != nil {
+			expectedDigest = *options.ExpectedSymbolsDigest
+		} else if command == 0x0a && options.ExpectedGroupsDigest != nil {
+			expectedDigest = *options.ExpectedGroupsDigest
+		}
+		if !bytes.Equal(request[1:], expectedDigest[:]) {
+			return fmt.Errorf("unexpected table digest for 0x%02x", command)
+		}
+		if options.DisconnectOnTables {
+			return nil
+		}
+		if options.TablesStatus != 0 {
+			if err := write([]byte{options.TablesStatus}); err != nil {
+				return err
+			}
+			return expectClose(conn)
+		}
 		reply := []byte{1}
-		if command == 0x08 {
-			symbol := make([]byte, 1936)
-			copy(symbol, "TEST.USD")
-			binary.LittleEndian.PutUint64(symbol[0x6a8:], math.Float64bits(100000))
-			binary.LittleEndian.PutUint64(symbol[0x6e8:], math.Float64bits(1))
+		if command == 0x08 && !options.SymbolsUnchanged {
+			symbol := options.SymbolsPayload
+			if len(symbol) == 0 {
+				symbol = make([]byte, 1936)
+				copy(symbol, "TEST.USD")
+				binary.LittleEndian.PutUint64(symbol[0x6a8:], math.Float64bits(100000))
+				binary.LittleEndian.PutUint64(symbol[0x6e8:], math.Float64bits(1))
+			}
 			reply = append([]byte{0}, compressed(symbol)...)
+		} else if command == 0x0a && !options.GroupsUnchanged && len(options.GroupsPayload) > 0 {
+			reply = append([]byte{0}, compressed(options.GroupsPayload)...)
 		}
 		if err := write(reply); err != nil {
 			return err

@@ -229,17 +229,17 @@ func (r *RollingPayload) advance(size int, prev byte) {
 
 func DecompressLZO(data []byte) ([]byte, error) {
 	if len(data) < 8 {
-		return nil, errors.New("compressed frame truncated")
+		return nil, &ParseDetailError{Reason: "lzo_header_truncated", Err: ErrDecompressionFailed}
 	}
 	expandedSize := int(binary.LittleEndian.Uint32(data[0:4]))
 	compressedSize := int(binary.LittleEndian.Uint32(data[4:8]))
 	if expandedSize <= 0 || expandedSize > MaxFrameSize || compressedSize != len(data)-8 {
-		return nil, errors.New("invalid compressed lengths")
+		return nil, &ParseDetailError{Reason: "lzo_invalid_lengths", Err: ErrDecompressionFailed}
 	}
 	out := make([]byte, expandedSize)
 	n, err := lzo.Decompress(data[8:], out)
 	if err != nil || n != expandedSize {
-		return nil, errors.New("LZO decompression failed")
+		return nil, &ParseDetailError{Reason: "lzo_decode_failed", Err: ErrDecompressionFailed}
 	}
 	return out, nil
 }

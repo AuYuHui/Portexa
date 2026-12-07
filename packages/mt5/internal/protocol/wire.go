@@ -17,12 +17,29 @@ const (
 )
 
 var (
-	ErrPeerClosed       = errors.New("mt5: peer closed connection")
-	ErrFrameTooLarge    = errors.New("mt5: frame exceeds size limit")
-	ErrTruncatedFrame   = errors.New("mt5: truncated wire frame")
-	ErrProtocolMismatch = errors.New("mt5: unexpected message type or sequence")
-	ErrAuthFailed       = errors.New("mt5: server proof authentication failed")
+	ErrPeerClosed          = errors.New("mt5: peer closed connection")
+	ErrFrameTooLarge       = errors.New("mt5: frame exceeds size limit")
+	ErrTruncatedFrame      = errors.New("mt5: truncated wire frame")
+	ErrProtocolMismatch    = errors.New("mt5: unexpected message type or sequence")
+	ErrAuthFailed          = errors.New("mt5: server proof authentication failed")
+	ErrDecompressionFailed = errors.New("mt5: LZO decompression failed")
 )
+
+// ParseDetailError attaches a redacted diagnostic reason code to a protocol
+// sentinel error without exposing account, symbol, ticket, or payload data.
+type ParseDetailError struct {
+	Reason string
+	Err    error
+}
+
+func (e *ParseDetailError) Error() string {
+	if e.Reason == "" {
+		return e.Err.Error()
+	}
+	return e.Err.Error() + " (" + e.Reason + ")"
+}
+
+func (e *ParseDetailError) Unwrap() error { return e.Err }
 
 type FrameHeader struct {
 	Type     uint8
@@ -35,7 +52,7 @@ func ReadHeader(r io.Reader) (FrameHeader, error) {
 	var buf [HeaderSize]byte
 	if _, err := io.ReadFull(r, buf[:]); err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return FrameHeader{}, ErrPeerClosed
+			return FrameHeader{}, fmt.Errorf("%w: %w", ErrPeerClosed, err)
 		}
 		return FrameHeader{}, err
 	}
@@ -79,7 +96,7 @@ func ReadFramePayload(r io.Reader, length uint32) ([]byte, error) {
 	payload := make([]byte, length)
 	if _, err := io.ReadFull(r, payload); err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return nil, ErrPeerClosed
+			return nil, fmt.Errorf("%w: %w", ErrPeerClosed, err)
 		}
 		return nil, err
 	}

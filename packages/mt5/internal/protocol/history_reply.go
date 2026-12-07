@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 	"time"
 )
@@ -71,25 +72,35 @@ func (r *historyReplyReader) readFrame() error {
 	return nil
 }
 
+func wrapHistoryReadErr(err error, reason string) error {
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, ErrPeerClosed) && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+		return &ParseDetailError{Reason: reason, Err: ErrTruncatedFrame}
+	}
+	return err
+}
+
 func parseHistoryReply(reply io.Reader, login uint64, start, end uint32) ([]DealRecord, error) {
 	var header [9]byte
 	if _, err := io.ReadFull(reply, header[:]); err != nil {
-		return nil, err
+		return nil, wrapHistoryReadErr(err, "deals_header_truncated")
 	}
 	if header[0] != dealHistoryCommand {
-		return nil, ErrProtocolMismatch
+		return nil, &ParseDetailError{Reason: "deals_header_command", Err: ErrProtocolMismatch}
 	}
 	var group [12]byte
 	groups := binary.LittleEndian.Uint32(header[5:])
 	if groups > uint32(maxHistoryReplySize/(len(group)+4)) {
-		return nil, ErrProtocolMismatch
+		return nil, &ParseDetailError{Reason: "deals_group_count_limit", Err: ErrProtocolMismatch}
 	}
 	var deals []DealRecord
 	seen := make(map[uint64]struct{})
 	var row [DealRecordSize]byte
 	for range groups {
 		if _, err := io.ReadFull(reply, group[:]); err != nil {
-			return nil, err
+			return nil, wrapHistoryReadErr(err, "deals_group_header_truncated")
 		}
 		var manifest map[uint64]struct{}
 		switch binary.LittleEndian.Uint32(group[8:]) {
@@ -99,24 +110,26 @@ func parseHistoryReply(reply io.Reader, login uint64, start, end uint32) ([]Deal
 			if err != nil {
 				return nil, err
 			}
+		case 1:
+			return nil, &ParseDetailError{Reason: "deals_cache_only_mode", Err: ErrProtocolMismatch}
 		case 2, 3, 4:
 			// Full records without a ticket manifest.
 		default:
-			return nil, ErrProtocolMismatch
+			return nil, &ParseDetailError{Reason: "deals_unknown_group_mode", Err: ErrProtocolMismatch}
 		}
 		count, err := readHistoryCount(reply)
 		if err != nil {
-			return nil, err
+			return nil, wrapHistoryReadErr(err, "deals_count_truncated")
 		}
 		if count > maxHistoryReplySize/DealRecordSize {
-			return nil, ErrFrameTooLarge
+			return nil, &ParseDetailError{Reason: "deals_count_limit", Err: ErrFrameTooLarge}
 		}
 		if manifest != nil && len(manifest) != int(count) {
-			return nil, ErrProtocolMismatch
+			return nil, &ParseDetailError{Reason: "deals_manifest_count_mismatch", Err: ErrProtocolMismatch}
 		}
 		for range count {
 			if _, err := io.ReadFull(reply, row[:]); err != nil {
-				return nil, err
+				return nil, wrapHistoryReadErr(err, "deals_row_truncated")
 			}
 			deal, err := ParseDealRecord(row[:], login)
 			if err != nil {
@@ -124,7 +137,7 @@ func parseHistoryReply(reply io.Reader, login uint64, start, end uint32) ([]Deal
 			}
 			if manifest != nil {
 				if _, present := manifest[deal.Ticket]; !present {
-					return nil, ErrProtocolMismatch
+					return nil, &ParseDetailError{Reason: "deals_manifest_ticket_missing", Err: ErrProtocolMismatch}
 				}
 				delete(manifest, deal.Ticket)
 			}
@@ -132,7 +145,7 @@ func parseHistoryReply(reply io.Reader, login uint64, start, end uint32) ([]Deal
 				continue
 			}
 			if _, duplicate := seen[deal.Ticket]; duplicate {
-				return nil, ErrProtocolMismatch
+				return nil, &ParseDetailError{Reason: "deals_duplicate_ticket", Err: ErrProtocolMismatch}
 			}
 			seen[deal.Ticket] = struct{}{}
 			deals = append(deals, deal)
@@ -140,7 +153,7 @@ func parseHistoryReply(reply io.Reader, login uint64, start, end uint32) ([]Deal
 		if manifest != nil {
 			var footer [16]byte
 			if _, err := io.ReadFull(reply, footer[:]); err != nil {
-				return nil, err
+				return nil, wrapHistoryReadErr(err, "deals_manifest_footer_truncated")
 			}
 		}
 	}
@@ -149,7 +162,7 @@ func parseHistoryReply(reply io.Reader, login uint64, start, end uint32) ([]Deal
 		if err != nil {
 			return nil, err
 		}
-		return nil, ErrProtocolMismatch
+		return nil, &ParseDetailError{Reason: "deals_trailing_bytes", Err: ErrProtocolMismatch}
 	}
 	return deals, nil
 }
@@ -157,20 +170,20 @@ func parseHistoryReply(reply io.Reader, login uint64, start, end uint32) ([]Deal
 func readHistoryManifest(reply io.Reader) (map[uint64]struct{}, error) {
 	count, err := readHistoryCount(reply)
 	if err != nil {
-		return nil, err
+		return nil, wrapHistoryReadErr(err, "deals_manifest_count_truncated")
 	}
 	if count > maxHistoryReplySize/(8+DealRecordSize) {
-		return nil, ErrFrameTooLarge
+		return nil, &ParseDetailError{Reason: "deals_manifest_count_limit", Err: ErrFrameTooLarge}
 	}
 	tickets := make(map[uint64]struct{})
 	var raw [8]byte
 	for range count {
 		if _, err := io.ReadFull(reply, raw[:]); err != nil {
-			return nil, err
+			return nil, wrapHistoryReadErr(err, "deals_manifest_ticket_truncated")
 		}
 		ticket := binary.LittleEndian.Uint64(raw[:])
 		if _, duplicate := tickets[ticket]; duplicate {
-			return nil, ErrProtocolMismatch
+			return nil, &ParseDetailError{Reason: "deals_manifest_duplicate", Err: ErrProtocolMismatch}
 		}
 		tickets[ticket] = struct{}{}
 	}

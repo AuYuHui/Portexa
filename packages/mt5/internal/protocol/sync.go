@@ -25,11 +25,12 @@ const (
 // SyncOptions specifies optional parameters for account synchronization.
 // Unspecified or zero values default to secure random values or verified baselines.
 type SyncOptions struct {
-	InstallationNumber uint64 // Client installation ID (randomly generated if 0)
-	DeviceID           string // 10-char alphanumeric device ID (randomly generated if empty)
-	ClientDeclaration  []byte // Raw UTF-16LE client declaration (built from DeviceID if nil)
-	MarketCache        []byte // Explicit market catalog descriptor.
-	FullMarketCatalog  bool   // Request full symbol configuration when no descriptor is supplied.
+	InstallationNumber uint64                  // Client installation ID (randomly generated if 0)
+	DeviceID           string                  // 10-char alphanumeric device ID (randomly generated if empty)
+	ClientDeclaration  []byte                  // Raw UTF-16LE client declaration (built from DeviceID if nil)
+	MarketCache        []byte                  // Explicit market catalog descriptor.
+	FullMarketCatalog  bool                    // Request full symbol configuration when no descriptor is supplied.
+	CachedMarginSpecs  map[string]MarginSymbol // Optional cached CFD margin specs for compact syncs.
 }
 
 // EncodeUTF16LE converts a string to little-endian UTF-16 byte slice.
@@ -135,10 +136,12 @@ type OrderSnapshot struct {
 }
 
 type SyncResult struct {
-	Account   AccountSnapshot
-	Positions []PositionSnapshot
-	Orders    []OrderSnapshot
-	RawData   []byte
+	Account      AccountSnapshot
+	Positions    []PositionSnapshot
+	Orders       []OrderSnapshot
+	RawData      []byte
+	PayloadBytes int
+	MarginSpecs  map[string]MarginSymbol
 }
 
 func BuildSyncRequest(session *AuthSession, login uint64, opts ...SyncOptions) ([]byte, error) {
@@ -232,17 +235,21 @@ func PerformSync(r io.Reader, w io.Writer, session *AuthSession, login uint64, o
 		return nil, err
 	}
 
+	var cachedSpecs map[string]MarginSymbol
+	if len(opts) > 0 {
+		cachedSpecs = opts[0].CachedMarginSpecs
+	}
 	var chunks [][]byte
 	var totalBytes int
 
 	for {
 		hdr, err := ReadHeader(r)
 		if err != nil {
-			return nil, err
+			return &SyncResult{PayloadBytes: totalBytes}, err
 		}
 		rawPayload, err := ReadFramePayload(r, hdr.Length)
 		if err != nil {
-			return nil, err
+			return &SyncResult{PayloadBytes: totalBytes}, err
 		}
 
 		compressed := (hdr.Flags & FlagCompressed) != 0
@@ -256,14 +263,14 @@ func PerformSync(r io.Reader, w io.Writer, session *AuthSession, login uint64, o
 		if compressed {
 			piece, err = DecompressLZO(decPayload)
 			if err != nil {
-				return nil, fmt.Errorf("decompression failed: %w", err)
+				return &SyncResult{PayloadBytes: totalBytes}, err
 			}
 		}
 
 		chunks = append(chunks, piece)
 		totalBytes += len(piece)
 		if totalBytes > MaxFrameSize {
-			return nil, ErrFrameTooLarge
+			return &SyncResult{PayloadBytes: totalBytes}, ErrFrameTooLarge
 		}
 
 		if (hdr.Flags & FlagFinal) != 0 {
@@ -272,17 +279,26 @@ func PerformSync(r io.Reader, w io.Writer, session *AuthSession, login uint64, o
 	}
 
 	full := bytes.Join(chunks, nil)
-	return ParseSyncPayload(full, login)
+	res, err := ParseSyncPayloadWithCache(full, login, cachedSpecs)
+	if err != nil {
+		return &SyncResult{PayloadBytes: len(full)}, err
+	}
+	res.PayloadBytes = len(full)
+	return res, nil
 }
 
 func ParseSyncPayload(payload []byte, login uint64) (*SyncResult, error) {
+	return ParseSyncPayloadWithCache(payload, login, nil)
+}
+
+func ParseSyncPayloadWithCache(payload []byte, login uint64, cachedSpecs map[string]MarginSymbol) (*SyncResult, error) {
 	var marker [9]byte
 	marker[0] = AccountRecordTag
 	binary.LittleEndian.PutUint64(marker[1:], login)
 
 	off := bytes.Index(payload, marker[:])
 	if off < 0 || off+1+AccountRecordSize > len(payload) {
-		return nil, errors.New("mt5: account record not found in synchronization payload")
+		return nil, &ParseDetailError{Reason: "account_record_missing", Err: ErrProtocolMismatch}
 	}
 	end := off + 1 + AccountRecordSize
 	record := payload[off+1 : end]
@@ -312,12 +328,13 @@ func ParseSyncPayload(payload []byte, login uint64) (*SyncResult, error) {
 			IsInvestor: flags&InvestorFlag != 0,
 			Name:       name,
 		},
-		RawData: payload,
+		RawData:      payload,
+		PayloadBytes: len(payload),
 	}
 
 	// Parse positions (Tag 0x20) and orders (Tag 0x1F) if present
 	parseEmbeddedRecords(payload, res)
-	res.Account.Margin, res.Account.MarginAvailable = calculateNativeMargin(payload[:off], payload[end:], res)
+	res.Account.Margin, res.Account.MarginAvailable, res.MarginSpecs = calculateNativeMargin(payload[:off], payload[end:], res, cachedSpecs)
 	return res, nil
 }
 

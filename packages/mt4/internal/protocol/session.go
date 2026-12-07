@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"time"
 	"unicode/utf16"
 )
 
@@ -14,13 +15,36 @@ const (
 	SyncLimit       = 16 << 20
 	AccountBaseSize = 0x3600
 	TradeRecordSize = 224
+	SymbolStride    = 1936
+	GroupStride     = 80
 )
 
 type TableResult struct {
-	Status  byte
-	Count   int
-	Records []TradeInfo
-	Data    []byte
+	Status       byte
+	Count        int
+	CacheHit     bool
+	PayloadBytes int
+	Records      []TradeInfo
+	Data         []byte
+}
+
+type PhaseTiming struct {
+	Operation    string
+	Duration     time.Duration
+	CacheHit     bool
+	PayloadBytes int
+	Err          error
+}
+
+type SessionOptions struct {
+	HistoryStart  uint32
+	HistoryEnd    uint32
+	HistoryWindow uint32
+	SymbolsDigest [16]byte
+	CachedSymbols []byte
+	GroupsDigest  [16]byte
+	CachedGroups  []byte
+	OnPhase       func(PhaseTiming)
 }
 
 type AccountInfo struct {
@@ -86,7 +110,8 @@ func ReadRecordBlock(reader io.Reader, state *StreamState, stride int, allowEmpt
 		return result, errors.New("synchronized table has an invalid Record boundary")
 	}
 	result.Count = len(data) / stride
-	if stride == 1936 {
+	result.PayloadBytes = len(data)
+	if stride == SymbolStride || stride == GroupStride {
 		result.Data = data
 	}
 	if stride == TradeRecordSize {
@@ -120,6 +145,7 @@ func ReadAuxiliary(reader io.Reader, state *StreamState) (TableResult, error) {
 		return result, err
 	}
 	result.Count = count
+	result.PayloadBytes = count * 68
 	return result, nil
 }
 
@@ -241,52 +267,118 @@ func ReadHistory(reader io.Reader, state *StreamState) (TableResult, error) {
 }
 
 func ReadLiveAccount(conn io.ReadWriter, response *InitialResponse, historyStart, historyEnd, historyWindow uint32) (SessionResult, error) {
+	return ReadLiveAccountWithOptions(conn, response, SessionOptions{
+		HistoryStart:  historyStart,
+		HistoryEnd:    historyEnd,
+		HistoryWindow: historyWindow,
+	})
+}
+
+func ReadLiveAccountWithOptions(conn io.ReadWriter, response *InitialResponse, options SessionOptions) (SessionResult, error) {
 	var result SessionResult
 	var err error
-	for _, command := range []byte{0x08, 0x0a} {
-		request := make([]byte, 17) // No local table cache: the digest is all zero.
-		request[0] = command
+	report := func(operation string, started time.Time, cacheHit bool, payloadBytes int, phaseErr error) {
+		if options.OnPhase != nil {
+			options.OnPhase(PhaseTiming{
+				Operation:    operation,
+				Duration:     time.Since(started),
+				CacheHit:     cacheHit,
+				PayloadBytes: payloadBytes,
+				Err:          phaseErr,
+			})
+		}
+	}
+
+	tablesStarted := time.Now()
+	tablesPayloadBytes := 0
+	for _, spec := range []struct {
+		command byte
+		stride  int
+		digest  [16]byte
+		cached  []byte
+	}{
+		{command: 0x08, stride: SymbolStride, digest: options.SymbolsDigest, cached: options.CachedSymbols},
+		{command: 0x0a, stride: GroupStride, digest: options.GroupsDigest, cached: options.CachedGroups},
+	} {
+		request := make([]byte, 17)
+		request[0] = spec.command
+		if len(spec.cached) > 0 && len(spec.cached)%spec.stride == 0 {
+			copy(request[1:], spec.digest[:])
+		}
 		if err := WriteCommand(conn, &response.Tx, request); err != nil {
-			return result, operationError("tables", err)
+			opErr := operationError("tables", err)
+			report("tables", tablesStarted, false, tablesPayloadBytes, opErr)
+			return result, opErr
 		}
-		stride := 1936
-		if command == 0x0a {
-			stride = 80
-		}
-		table, err := ReadTable(conn, &response.Rx, stride)
+		table, err := ReadTable(conn, &response.Rx, spec.stride)
 		if err != nil {
-			return result, operationError("tables", err)
+			opErr := operationError("tables", err)
+			report("tables", tablesStarted, false, tablesPayloadBytes, opErr)
+			return result, opErr
 		}
-		if command == 0x08 {
+		if table.Status == 1 && len(spec.cached) > 0 && len(spec.cached)%spec.stride == 0 {
+			table.CacheHit = true
+			table.Data = spec.cached
+			table.Count = len(spec.cached) / spec.stride
+		}
+		tablesPayloadBytes += table.PayloadBytes
+		if spec.command == 0x08 {
 			result.Symbols = table
 		} else {
 			result.Groups = table
 		}
 	}
+	tablesCacheHit := (result.Symbols.CacheHit || result.Groups.CacheHit) && tablesPayloadBytes == 0
+	report("tables", tablesStarted, tablesCacheHit, tablesPayloadBytes, nil)
+
+	auxStarted := time.Now()
 	if err := WriteCommand(conn, &response.Tx, []byte{0x21}); err != nil {
-		return result, operationError("auxiliary", err)
+		opErr := operationError("auxiliary", err)
+		report("auxiliary", auxStarted, false, 0, opErr)
+		return result, opErr
 	}
 	result.Auxiliary, err = ReadAuxiliary(conn, &response.Rx)
 	if err != nil {
-		return result, operationError("auxiliary", err)
+		opErr := operationError("auxiliary", err)
+		report("auxiliary", auxStarted, false, result.Auxiliary.PayloadBytes, opErr)
+		return result, opErr
 	}
-	if historyStart < historyEnd {
-		result.History, result.HistoryCovered, err = synchronizeHistory(conn, response, historyStart, historyEnd, historyWindow)
+	report("auxiliary", auxStarted, false, result.Auxiliary.PayloadBytes, nil)
+
+	if options.HistoryStart < options.HistoryEnd {
+		histStarted := time.Now()
+		result.History, result.HistoryCovered, err = synchronizeHistory(conn, response, options.HistoryStart, options.HistoryEnd, options.HistoryWindow)
+		histBytes := len(result.History.Records) * TradeRecordSize
 		if err != nil {
-			return result, operationError("history", err)
+			opErr := operationError("history", err)
+			report("history", histStarted, false, histBytes, opErr)
+			return result, opErr
 		}
 		result.HistoryRead = true
+		report("history", histStarted, false, histBytes, nil)
 	}
+
+	acctStarted := time.Now()
 	if err := WriteCommand(conn, &response.Tx, AccountRequest(response.ServerBuild)); err != nil {
-		return result, operationError("account", err)
+		opErr := operationError("account", err)
+		report("account", acctStarted, false, 0, opErr)
+		return result, opErr
 	}
 	result.Account, err = ReadAccount(conn, &response.Rx)
 	if err != nil {
-		return result, operationError("account", err)
+		opErr := operationError("account", err)
+		report("account", acctStarted, false, len(result.Account.Raw), opErr)
+		return result, opErr
 	}
 	result.AccountRead = true
+	report("account", acctStarted, false, len(result.Account.Raw), nil)
+
+	marginStarted := time.Now()
 	if err := CalculateMargin(&result.Account, result.Symbols.Data); err != nil {
-		return result, operationError("margin", err)
+		opErr := operationError("margin", err)
+		report("margin", marginStarted, result.Symbols.CacheHit, 0, opErr)
+		return result, opErr
 	}
+	report("margin", marginStarted, result.Symbols.CacheHit, 0, nil)
 	return result, nil
 }

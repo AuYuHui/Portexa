@@ -285,11 +285,12 @@ func UnpackInner(input []byte, key [16]byte) ([]Record, error) {
 }
 
 type InitialResponse struct {
-	ServerBuild uint16
-	Field       uint32
-	Key         [16]byte
-	Records     []Record
-	Rx, Tx      StreamState
+	ServerBuild   uint16
+	Field         uint32
+	Key           [16]byte
+	Records       []Record
+	Rx, Tx        StreamState
+	ResponseBytes int
 }
 
 func ReadInitial(reader io.Reader, login uint32, password string) (InitialResponse, error) {
@@ -345,6 +346,7 @@ func ReadInitial(reader io.Reader, login uint32, password string) (InitialRespon
 	if err != nil {
 		return result, err
 	}
+	result.ResponseBytes = 1 + 7 + 64 + 8 + length
 	body, err = DecodePayload(body, mode, result.Key)
 	if err != nil {
 		return result, err

@@ -2,6 +2,7 @@
 package mt5
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -59,13 +60,20 @@ func Probe(ctx context.Context, cfg Config) (Result, error) {
 	d := net.Dialer{Timeout: 10 * time.Second}
 	conn, err := d.DialContext(ctx, "tcp", target)
 	if err != nil {
-		return Result{}, err
+		return Result{}, classifyDialError(ctx, err)
 	}
 	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := conn.SetDeadline(deadline); err != nil {
+			return Result{}, sessionProtocolErrorForPhase(ctx, string(SnapshotHandshake), err)
+		}
+	}
 
 	session, err := protocol.HandshakeAndAuthenticate(conn, conn, cfg.Login, cfg.Password)
 	if err != nil {
-		return Result{}, sessionProtocolError(ctx, err)
+		return Result{}, sessionProtocolErrorForPhase(ctx, string(SnapshotHandshake), err)
 	}
 
 	return Result{
@@ -84,42 +92,176 @@ func sessionError(session *protocol.AuthSession) error {
 
 // Fetch authenticates and synchronizes the account funds, open positions and pending orders.
 func Fetch(ctx context.Context, cfg Config) (Result, error) {
+	return FetchWithOptions(ctx, cfg, SnapshotOptions{})
+}
+
+// FetchWithOptions authenticates and synchronizes the account snapshot with
+// optional catalog caching and structured per-phase diagnostics.
+func FetchWithOptions(ctx context.Context, cfg Config, options SnapshotOptions) (Result, error) {
 	if !validConfig(cfg) {
 		return Result{}, ErrConfig
 	}
-	return fetchSnapshot(ctx, cfg, len(cfg.MarketCache) == 0)
-}
-
-func fetchSnapshot(ctx context.Context, cfg Config, fullCatalog bool) (Result, error) {
-	target := net.JoinHostPort(cfg.IPAddress, strconv.Itoa(cfg.Port))
-	d := net.Dialer{Timeout: 15 * time.Second}
-	conn, err := d.DialContext(ctx, "tcp", target)
-	if err != nil {
+	descriptor, fullCatalog, mode, cachedSpecs := resolveCatalogPlan(cfg, options)
+	res, err := fetchSnapshotOnce(ctx, cfg, options, descriptor, fullCatalog, mode, cachedSpecs)
+	if err == nil {
+		return res, nil
+	}
+	var shouldFallback bool
+	if fullCatalog && !options.DisableFallback && ctx.Err() == nil {
+		class := NetErrorClass(err)
+		shouldFallback = class == NetErrEOF || class == NetErrUnexpectedEOF || class == NetErrFrameLimit
+	}
+	if !shouldFallback {
 		return Result{}, err
 	}
+	return fetchSnapshotOnce(ctx, cfg, options, protocol.DefaultMarketCache, false, CatalogModeFallbackCompact, cachedSpecs)
+}
+
+func resolveCatalogPlan(cfg Config, options SnapshotOptions) (descriptor []byte, fullCatalog bool, mode CatalogMode, cachedSpecs map[string]protocol.MarginSymbol) {
+	cacheDesc, preferCompact, specs := options.Cache.snapshot()
+	cachedSpecs = specs
+
+	explicitDesc := options.MarketCache
+	if len(explicitDesc) == 0 {
+		explicitDesc = cfg.MarketCache
+	}
+	if len(explicitDesc) == 0 {
+		explicitDesc = cacheDesc
+	}
+
+	if options.FullCatalog != nil {
+		if *options.FullCatalog {
+			return nil, true, CatalogModeFull, cachedSpecs
+		}
+		if len(explicitDesc) == 0 {
+			explicitDesc = protocol.DefaultMarketCache
+		}
+		return explicitDesc, false, CatalogModeCached, cachedSpecs
+	}
+	if len(explicitDesc) > 0 {
+		return explicitDesc, false, CatalogModeCached, cachedSpecs
+	}
+	if preferCompact {
+		return protocol.DefaultMarketCache, false, CatalogModeCached, cachedSpecs
+	}
+	return nil, true, CatalogModeFull, cachedSpecs
+}
+
+func fetchSnapshotOnce(
+	ctx context.Context,
+	cfg Config,
+	options SnapshotOptions,
+	marketCache []byte,
+	fullCatalog bool,
+	mode CatalogMode,
+	cachedSpecs map[string]protocol.MarginSymbol,
+) (Result, error) {
+	emit := func(event SnapshotPhaseEvent) {
+		if options.OnPhase != nil {
+			options.OnPhase(event)
+		}
+	}
+
+	target := net.JoinHostPort(cfg.IPAddress, strconv.Itoa(cfg.Port))
+	d := net.Dialer{Timeout: 15 * time.Second}
+	started := time.Now()
+	conn, err := d.DialContext(ctx, "tcp", target)
+	if err != nil {
+		classified := classifyDialError(ctx, err)
+		emit(SnapshotPhaseEvent{
+			Phase:       SnapshotConnect,
+			Duration:    time.Since(started),
+			CatalogMode: mode,
+			NetErrClass: NetErrorClass(classified),
+			Detail:      ErrorDetail(classified),
+			Err:         classified,
+		})
+		return Result{}, classified
+	}
+	emit(SnapshotPhaseEvent{
+		Phase:       SnapshotConnect,
+		Duration:    time.Since(started),
+		CatalogMode: mode,
+	})
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 
+	started = time.Now()
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := conn.SetDeadline(deadline); err != nil {
+			classified := sessionProtocolErrorForPhase(ctx, string(SnapshotHandshake), err)
+			emit(SnapshotPhaseEvent{
+				Phase:       SnapshotHandshake,
+				Duration:    time.Since(started),
+				CatalogMode: mode,
+				NetErrClass: NetErrorClass(classified),
+				Detail:      ErrorDetail(classified),
+				Err:         classified,
+			})
+			return Result{}, classified
+		}
+	}
 	session, err := protocol.HandshakeAndAuthenticate(conn, conn, cfg.Login, cfg.Password)
 	if err != nil {
-		return Result{}, sessionProtocolError(ctx, err)
+		classified := sessionProtocolErrorForPhase(ctx, string(SnapshotHandshake), err)
+		emit(SnapshotPhaseEvent{
+			Phase:       SnapshotHandshake,
+			Duration:    time.Since(started),
+			CatalogMode: mode,
+			NetErrClass: NetErrorClass(classified),
+			Detail:      ErrorDetail(classified),
+			Err:         classified,
+		})
+		return Result{}, classified
 	}
+	emit(SnapshotPhaseEvent{
+		Phase:        SnapshotHandshake,
+		Duration:     time.Since(started),
+		CatalogMode:  mode,
+		PayloadBytes: session.HandshakeBytes,
+	})
 
 	syncOpts := protocol.SyncOptions{
 		InstallationNumber: cfg.InstallationNumber,
 		DeviceID:           cfg.DeviceID,
-		MarketCache:        cfg.MarketCache,
+		MarketCache:        marketCache,
 		FullMarketCatalog:  fullCatalog,
+		CachedMarginSpecs:  cachedSpecs,
 	}
+	started = time.Now()
 	syncRes, err := protocol.PerformSync(conn, conn, session, cfg.Login, syncOpts)
+	payloadBytes := 0
+	if syncRes != nil {
+		payloadBytes = syncRes.PayloadBytes
+	}
 	if err != nil {
-		if fullCatalog && ctx.Err() == nil &&
-			(errors.Is(err, protocol.ErrPeerClosed) || errors.Is(err, protocol.ErrFrameTooLarge)) {
-			_ = conn.Close()
-			return fetchSnapshot(ctx, cfg, false)
-		}
-		return Result{}, sessionProtocolError(ctx, err)
+		classified := sessionProtocolErrorForPhase(ctx, string(SnapshotAccountSync), err)
+		emit(SnapshotPhaseEvent{
+			Phase:        SnapshotAccountSync,
+			Duration:     time.Since(started),
+			CatalogMode:  mode,
+			PayloadBytes: payloadBytes,
+			NetErrClass:  NetErrorClass(classified),
+			Detail:       ErrorDetail(classified),
+			Err:          classified,
+		})
+		return Result{}, classified
+	}
+	emit(SnapshotPhaseEvent{
+		Phase:          SnapshotAccountSync,
+		Duration:       time.Since(started),
+		CatalogMode:    mode,
+		PayloadBytes:   payloadBytes,
+		PositionsCount: len(syncRes.Positions),
+	})
+
+	effectiveCache := marketCache
+	if len(effectiveCache) == 0 {
+		effectiveCache = protocol.DefaultMarketCache
+	}
+	if options.Cache != nil {
+		options.Cache.update(effectiveCache, mode == CatalogModeFallbackCompact, syncRes.MarginSpecs)
 	}
 
 	res := Result{
@@ -133,6 +275,9 @@ func fetchSnapshot(ctx context.Context, cfg Config, fullCatalog bool) (Result, e
 			Margin:          syncRes.Account.Margin,
 			MarginAvailable: syncRes.Account.MarginAvailable,
 		},
+		CatalogMode:  mode,
+		MarketCache:  bytes.Clone(effectiveCache),
+		PayloadBytes: payloadBytes,
 	}
 
 	for _, p := range syncRes.Positions {

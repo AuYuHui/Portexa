@@ -17,7 +17,8 @@ func validateReadOnlyCommand(command []byte) error {
 			return nil
 		}
 	case 0x08, 0x0a:
-		if len(command) == 17 && bytes.Equal(command[1:], make([]byte, 16)) {
+		// Read-only configuration table sync: 1-byte opcode + 16-byte MD5 cache digest.
+		if len(command) == 17 {
 			return nil
 		}
 	case 0x22:

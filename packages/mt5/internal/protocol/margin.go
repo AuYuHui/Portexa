@@ -18,7 +18,7 @@ const (
 	nativePositionSize     = 672
 )
 
-type marginSymbol struct {
+type MarginSymbol struct {
 	contract, hedgedContract float64
 	rates                    [2]float64
 	largerLeg                bool
@@ -43,7 +43,7 @@ func catalogSymbolSize(data []byte) (int, bool) {
 	return end, end <= len(data)
 }
 
-func marginSymbols(catalog []byte) map[string]marginSymbol {
+func marginSymbols(catalog []byte) map[string]MarginSymbol {
 	const headerSize = groupSymbolCountOffset + 4 + groupTrailerSize + 8
 	if len(catalog) < headerSize || binary.LittleEndian.Uint32(catalog) != 0 || catalog[4] != 0x07 {
 		return nil
@@ -62,7 +62,7 @@ func marginSymbols(catalog []byte) map[string]marginSymbol {
 	if count == 0 || count > uint32(len(catalog)/minSymbolSize) {
 		return nil
 	}
-	symbols := make(map[string]marginSymbol)
+	symbols := make(map[string]MarginSymbol)
 	seen := make(map[string]bool)
 	for range count {
 		size, ok := catalogSymbolSize(catalog)
@@ -85,7 +85,7 @@ func marginSymbols(catalog []byte) map[string]marginSymbol {
 		if floatAt(group, 836) != 0 || floatAt(group, 844) != 0 {
 			continue
 		}
-		spec := marginSymbol{
+		spec := MarginSymbol{
 			contract: floatAt(row, 1648), hedgedContract: floatAt(group, 988),
 			largerLeg: binary.LittleEndian.Uint32(group[1080:1084])&hedgedUseLargerLeg != 0,
 		}
@@ -107,23 +107,27 @@ type marginLeg struct {
 	lots, openNotional, conversion float64
 }
 
-func calculateNativeMargin(catalog, trades []byte, result *SyncResult) (float64, bool) {
+func calculateNativeMargin(catalog, trades []byte, result *SyncResult, cachedSpecs map[string]MarginSymbol) (float64, bool, map[string]MarginSymbol) {
+	parsedSpecs := marginSymbols(catalog)
+	specs := parsedSpecs
+	if len(specs) == 0 {
+		specs = cachedSpecs
+	}
 	// A complete no-pending-orders reply has tag 0x1f, then tag 0x24
 	// and a counted list of positions. The legacy scanner alone cannot
 	// establish completeness for an account-wide amount.
 	const positionsStart = 18
 	if len(trades) < positionsStart || trades[0] != 0x1f || trades[9] != 0x24 ||
 		binary.LittleEndian.Uint32(trades[5:9]) != 0 || result.Account.Leverage == 0 || len(result.Orders) != 0 {
-		return 0, false
+		return 0, false, parsedSpecs
 	}
 	count := binary.LittleEndian.Uint32(trades[14:18])
 	trades = trades[positionsStart:]
 	if count == 0 || count != uint32(len(result.Positions)) || count > uint32(len(trades)/nativePositionSize) {
-		return 0, false
+		return 0, false, parsedSpecs
 	}
-	specs := marginSymbols(catalog)
 	if len(specs) == 0 {
-		return 0, false
+		return 0, false, parsedSpecs
 	}
 	type exposure struct {
 		legs [2]marginLeg
@@ -134,7 +138,7 @@ func calculateNativeMargin(catalog, trades []byte, result *SyncResult) (float64,
 		row := trades[:nativePositionSize]
 		trades = trades[nativePositionSize:]
 		if binary.LittleEndian.Uint64(row[72:80]) != result.Account.Login {
-			return 0, false
+			return 0, false, parsedSpecs
 		}
 		name := decodeUTF16String(row[120:184])
 		side := binary.LittleEndian.Uint32(row[184:188])
@@ -144,7 +148,7 @@ func calculateNativeMargin(catalog, trades []byte, result *SyncResult) (float64,
 		spec, found := specs[name]
 		if !found || side > 1 || !positiveFinite(openPrice) || !positiveFinite(conversion) ||
 			volume == 0 || floatAt(row, 360) != spec.contract || digits > 8 || (i > 0 && digits != currencyDigits) {
-			return 0, false
+			return 0, false, parsedSpecs
 		}
 		currencyDigits = digits
 		if bySymbol[name] == nil {
@@ -155,7 +159,7 @@ func calculateNativeMargin(catalog, trades []byte, result *SyncResult) (float64,
 		// side. Leave mixed conversions unavailable until their rounding and
 		// weighting have been verified.
 		if leg.lots != 0 && leg.conversion != conversion {
-			return 0, false
+			return 0, false, parsedSpecs
 		}
 		lots := float64(volume) / 100_000_000
 		leg.lots += lots
@@ -168,10 +172,10 @@ func calculateNativeMargin(catalog, trades []byte, result *SyncResult) (float64,
 	}
 	scale := math.Pow10(int(currencyDigits))
 	rounded := math.Round(total*scale) / scale
-	return rounded, positiveFinite(rounded)
+	return rounded, positiveFinite(rounded), parsedSpecs
 }
 
-func cfdMargin(spec marginSymbol, legs [2]marginLeg, leverage float64) float64 {
+func cfdMargin(spec MarginSymbol, legs [2]marginLeg, leverage float64) float64 {
 	buy, sell := legs[0], legs[1]
 	buyMargin := buy.openNotional * spec.contract * buy.conversion * spec.rates[0] / leverage
 	sellMargin := sell.openNotional * spec.contract * sell.conversion * spec.rates[1] / leverage

@@ -32,18 +32,33 @@ func BuildHistoryRequest(start, end uint32) []byte {
 	return request
 }
 
-func FetchHistoryDeals(conn io.ReadWriter, outState, inState *RollingPayload, seq uint16, login uint64, start, end uint32) ([]DealRecord, error) {
+type HistoryDealsResult struct {
+	Deals        []DealRecord
+	PayloadBytes int
+}
+
+func FetchHistoryDealsWithStats(conn io.ReadWriter, outState, inState *RollingPayload, seq uint16, login uint64, start, end uint32) (HistoryDealsResult, error) {
 	request := outState.Encode(BuildHistoryRequest(start, end))
 	if err := WriteFrame(conn, FrameHeader{Type: TypeHistory, Length: uint32(len(request)), Sequence: seq, Flags: FlagFinal}, request); err != nil {
-		return nil, err
+		return HistoryDealsResult{}, err
 	}
 
-	return parseHistoryReply(&historyReplyReader{conn: conn, state: inState, sequence: seq}, login, start, end)
+	reader := &historyReplyReader{conn: conn, state: inState, sequence: seq}
+	deals, err := parseHistoryReply(reader, login, start, end)
+	return HistoryDealsResult{Deals: deals, PayloadBytes: reader.received}, err
+}
+
+func FetchHistoryDeals(conn io.ReadWriter, outState, inState *RollingPayload, seq uint16, login uint64, start, end uint32) ([]DealRecord, error) {
+	res, err := FetchHistoryDealsWithStats(conn, outState, inState, seq, login, start, end)
+	return res.Deals, err
 }
 
 func ParseDealRecord(row []byte, login uint64) (DealRecord, error) {
-	if len(row) != DealRecordSize || binary.LittleEndian.Uint64(row[72:80]) != login {
-		return DealRecord{}, ErrProtocolMismatch
+	if len(row) != DealRecordSize {
+		return DealRecord{}, &ParseDetailError{Reason: "deals_row_size", Err: ErrProtocolMismatch}
+	}
+	if binary.LittleEndian.Uint64(row[72:80]) != login {
+		return DealRecord{}, &ParseDetailError{Reason: "deals_login_mismatch", Err: ErrProtocolMismatch}
 	}
 	uint64At := func(offset int) uint64 {
 		return binary.LittleEndian.Uint64(row[offset : offset+8])
@@ -54,14 +69,17 @@ func ParseDealRecord(row []byte, login uint64) (DealRecord, error) {
 	ticket := uint64At(0)
 	seconds := uint64At(104)
 	millis := uint64At(548)
-	if seconds == 0 || seconds > math.MaxInt32 || ticket == 0 {
-		return DealRecord{}, ErrProtocolMismatch
+	if ticket == 0 {
+		return DealRecord{}, &ParseDetailError{Reason: "deals_invalid_ticket", Err: ErrProtocolMismatch}
+	}
+	if seconds == 0 || seconds > math.MaxInt32 {
+		return DealRecord{}, &ParseDetailError{Reason: "deals_invalid_timestamp", Err: ErrProtocolMismatch}
 	}
 	if millis == 0 {
 		millis = seconds * 1000
 	}
 	if millis/1000 != seconds {
-		return DealRecord{}, ErrProtocolMismatch
+		return DealRecord{}, &ParseDetailError{Reason: "deals_millis_mismatch", Err: ErrProtocolMismatch}
 	}
 	return DealRecord{
 		Ticket: ticket, Order: uint64At(88), Position: uint64At(288), Time: int64(millis),

@@ -2,6 +2,8 @@
 // It has no CLI, storage, aggregation, or terminal runtime dependency.
 package mt4
 
+import "time"
+
 // PasswordType is a caller declaration; the server indicator is not proof of it.
 type PasswordType string
 
@@ -23,12 +25,62 @@ type HistoryRange struct {
 	Start, End uint32
 }
 
-// Options controls optional history synchronization. Nil History skips it.
+// Phase identifies one stage of a Fetch execution.
+type Phase string
+
+const (
+	PhaseConnect        Phase = "connect"
+	PhaseInitial        Phase = "initial"
+	PhaseAuthentication Phase = "authentication"
+	PhaseConfiguration  Phase = "configuration"
+	PhaseTables         Phase = "tables"
+	PhaseAuxiliary      Phase = "auxiliary"
+	PhaseHistory        Phase = "history"
+	PhaseAccount        Phase = "account"
+	PhaseMargin         Phase = "margin"
+)
+
+// NetErrClass is a redacted classification of the underlying transport or
+// protocol failure cause. It contains no IP addresses, credentials, or payloads.
+type NetErrClass string
+
+const (
+	NetErrNone           NetErrClass = ""
+	NetErrDialTimeout    NetErrClass = "dial_timeout"
+	NetErrReadTimeout    NetErrClass = "read_timeout"
+	NetErrWriteTimeout   NetErrClass = "write_timeout"
+	NetErrConnRefused    NetErrClass = "conn_refused"
+	NetErrConnReset      NetErrClass = "conn_reset"
+	NetErrEOF            NetErrClass = "eof"
+	NetErrUnexpectedEOF  NetErrClass = "unexpected_eof"
+	NetErrStatusRejected NetErrClass = "status_rejected"
+	NetErrProtocolParse  NetErrClass = "protocol_parse"
+	NetErrOther          NetErrClass = "other"
+)
+
+// PhaseEvent carries pure redacted diagnostic metadata for a Fetch phase.
+type PhaseEvent struct {
+	Phase        Phase
+	Duration     time.Duration
+	CacheHit     bool
+	PayloadBytes int
+	NetErrClass  NetErrClass
+	Err          error
+}
+
+// Options controls optional history synchronization, table caching, and phase telemetry.
 type Options struct {
 	History *HistoryRange
 	// HistoryWindowSeconds splits a query into overlapping time windows. Zero
 	// requests one block. Ticket-based reconciliation removes boundary duplicates.
 	HistoryWindowSeconds uint32
+	// TableCache optionally caches read-only Symbols (0x08) and Groups (0x0a)
+	// tables in memory and sends their 16-byte MD5 digests to avoid downloading
+	// unchanged broker tables on every Fetch.
+	TableCache *TableCache
+	// OnPhase optionally receives redacted timing and error-class telemetry
+	// for each Fetch phase.
+	OnPhase func(PhaseEvent)
 }
 
 // Account exposes decoded protocol values, not inferred trading permissions.
@@ -74,8 +126,9 @@ func (t Trade) NetProfit() float64 { return t.Profit + t.Commission + t.Swap + t
 
 // Table describes synchronization. Status 1 has no new body, not an empty cache.
 type Table struct {
-	Status byte
-	Count  int
+	Status   byte
+	Count    int
+	CacheHit bool
 }
 
 type RecordInfo struct {
