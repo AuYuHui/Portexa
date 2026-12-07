@@ -680,3 +680,72 @@ func TestStreamSessionUnsupportedProtocolFallsBackWithoutDisablingAccount(t *tes
 		t.Fatalf("expected fallback_to_polling=true protocol_parse log, got: %s", raw)
 	}
 }
+
+func TestStreamSessionReconcileDetectsSwapDriftAndRebuilds(t *testing.T) {
+	f := testutil.New(t, true)
+	serverRec, endpoint := f.Server(t, "Synthetic-MT5-SwapDrift")
+	account := f.Account(t, serverRec, endpoint, 8409, "USC")
+
+	now := time.Now()
+	openWall := uint32(now.Unix())
+	seedJob, err := f.Accounts.Claim(t.Context(), account.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedRes := makeMT4ResultWithTrades(50000, []mt4.Trade{
+		{Ticket: 9101, Symbol: "XAUUSD.c", Command: 1, VolumeHundredths: 1, OpenTime: openWall, Profit: -6.88, Swap: 0},
+	})
+	seedSnap, seedPos, err := syncer.Convert(seedJob, seedRes, now.UnixMilli()-20, now.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Accounts.Publish(t.Context(), seedJob, seedSnap, seedPos, now.Add(time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	var openCalls atomic.Int32
+	var logBuf lockedLogBuffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	engine := syncer.New(f.Accounts, func(_ context.Context, _ mt4.Config, _ mt4.Options) (mt4.Result, error) {
+		// Authoritative reconcile reports overnight rollover swap = -3.20.
+		return makeMT4ResultWithTrades(50000, []mt4.Trade{
+			{Ticket: 9101, Symbol: "XAUUSD.c", Command: 1, VolumeHundredths: 1, OpenTime: openWall, Profit: -6.88, Swap: -3.20},
+		}), nil
+	}, syncer.Options{
+		Interval:                time.Hour,
+		LiveInterval:            40 * time.Millisecond,
+		Logger:                  logger,
+		StreamTickThrottle:      20 * time.Millisecond,
+		StreamReconcileInterval: 60 * time.Millisecond,
+		StreamWatchCheckPeriod:  time.Hour,
+		OpenMT4Session: func(_ context.Context, _ mt4.Config, _ mt4.SessionOptions) (syncer.MT4StreamSession, error) {
+			n := openCalls.Add(1)
+			swap := 0.0
+			if n >= 2 {
+				swap = -3.20
+			}
+			return newFakeMT4Session(makeMT4ResultWithTrades(50000, []mt4.Trade{
+				{Ticket: 9101, Symbol: "XAUUSD.c", Command: 1, VolumeHundredths: 1, OpenTime: openWall, Profit: -6.88, Swap: swap},
+			})), nil
+		},
+	})
+	startEngine(t, engine)
+
+	_, unsub := f.Accounts.LiveHub().Subscribe(account.ID)
+	defer unsub()
+
+	// Reconcile must detect the swap change (-3.20 vs 0.0), trigger rebuild (openCalls >= 2),
+	// and publish updated floating net profit (-10.08).
+	eventually(t, func() bool {
+		latest, ok := f.Accounts.LiveHub().Latest(account.ID)
+		return openCalls.Load() >= 2 && ok && latest.FloatingProfit != nil && latest.FloatingProfit.String() == "-10.08"
+	})
+
+	raw := logBuf.String()
+	if !strings.Contains(raw, `"stream_session_reconciled"`) ||
+		!strings.Contains(raw, `"drifted":true`) ||
+		!strings.Contains(raw, `"needs_rebuild":true`) {
+		t.Fatalf("expected swap drift rebuild log, got: %s", raw)
+	}
+}

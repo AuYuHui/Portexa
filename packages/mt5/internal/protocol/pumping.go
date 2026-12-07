@@ -135,8 +135,9 @@ func ParsePump0x37(payload []byte, login uint64) (*PumpMessage, error) {
 						item.PositionClosed = true
 					}
 				}
-			} else if item.HasDeal && (item.Deal.Entry == 1 || item.Deal.Entry == 3) && item.Deal.Position > 0 {
-				// Position block zeroed out on full close; deal carries closed position ID.
+			}
+			if !item.HasPosition && !item.PositionClosed && item.HasDeal && (item.Deal.Entry == 1 || item.Deal.Entry == 3) && item.Deal.Position > 0 {
+				// Position block zeroed or partially cleared on full close; deal carries closed position ID.
 				item.PositionClosed = true
 			}
 			msg.DealPositions = append(msg.DealPositions, item)

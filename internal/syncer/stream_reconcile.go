@@ -356,7 +356,8 @@ func detectStreamDrift(streamSnap storage.Snapshot, streamPos []storage.Position
 		cur, ok := byTicket[p.Ticket]
 		if !ok || cur.Command != p.Command || cur.Symbol != p.Symbol ||
 			cur.VolumeHundredths != p.VolumeHundredths ||
-			!cur.SL.Equal(p.SL) || !cur.TP.Equal(p.TP) {
+			!cur.SL.Equal(p.SL) || !cur.TP.Equal(p.TP) ||
+			!cur.Swap.Equal(p.Swap) || !cur.Commission.Equal(p.Commission) || !cur.Taxes.Equal(p.Taxes) {
 			return true, true
 		}
 		if (cur.ExactLots == nil) != (p.ExactLots == nil) ||

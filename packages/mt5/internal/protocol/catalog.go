@@ -16,10 +16,14 @@ const (
 	symbolPointOffset          = 1428 // 0x594 (float64 LE)
 	symbolMultiplyOffset       = 1436 // 0x59C (float64 LE)
 	symbolIDOffset             = 1444 // 0x5A4 (uint32 LE)
+	symbolTickValueOffset      = 1632 // 0x660 (float64 LE)
+	symbolTickSizeOffset       = 1640 // 0x668 (float64 LE)
 	symbolContractSizeOffset   = 1648 // 0x670 (float64 LE)
 	symbolCalcModeOffset       = 1660 // 0x67C (uint32 LE)
 
 	// Verified 0x24 native 672-byte position/order record field offsets (from row[0]).
+	// Cross-checked against live captures and MT5 build 6300 CViewPosition / profit calc:
+	//   +0xE8 (232) Profit, +0xF0 (240) RateProfit, +0xF8 (248) RateMargin, +0x110 (272) Swap (Storage).
 	posNativeTicketOffset   = 0
 	posLoginOffset          = 72
 	posOpenTimeOffset       = 104
@@ -32,9 +36,10 @@ const (
 	posTPOffset             = 216
 	posVolumeUnitsOffset    = 224
 	posProfitOffset         = 232
-	posSwapOffset           = 240
-	posRateProfitOffset     = 248
-	posFallbackTicketOffset = 280
+	posRateProfitOffset     = 240
+	posRateMarginOffset     = 248
+	posSwapOffset           = 272
+	posFallbackTicketOffset = 280 // ExpertID / Magic on live rows; only last-resort fallback.
 	posIdentifierOffset     = 288
 	posCommentOffset        = 296
 	posCommentEnd           = 360
@@ -50,6 +55,8 @@ type SymbolSpec struct {
 	Digits         uint32
 	Point          float64
 	Multiply       float64
+	TickValue      float64
+	TickSize       float64
 	ContractSize   float64
 	CalcMode       uint32
 	CurrencyBase   string
@@ -97,6 +104,8 @@ func ParseCatalog(catalog []byte) (map[string]SymbolSpec, map[string]MarginSymbo
 		digits := binary.LittleEndian.Uint32(row[symbolDigitsOffset : symbolDigitsOffset+4])
 		point := floatAt(row, symbolPointOffset)
 		multiply := floatAt(row, symbolMultiplyOffset)
+		tickValue := finiteOrZero(floatAt(row, symbolTickValueOffset))
+		tickSize := finiteOrZero(floatAt(row, symbolTickSizeOffset))
 		contractSize := floatAt(row, symbolContractSizeOffset)
 		calcMode := binary.LittleEndian.Uint32(row[symbolCalcModeOffset : symbolCalcModeOffset+4])
 		symbolID := binary.LittleEndian.Uint32(row[symbolIDOffset : symbolIDOffset+4])
@@ -107,6 +116,8 @@ func ParseCatalog(catalog []byte) (map[string]SymbolSpec, map[string]MarginSymbo
 			Digits:         digits,
 			Point:          point,
 			Multiply:       multiply,
+			TickValue:      tickValue,
+			TickSize:       tickSize,
 			ContractSize:   contractSize,
 			CalcMode:       calcMode,
 			CurrencyBase:   decodeUTF16String(row[symbolCurrencyBaseOffset : symbolCurrencyBaseOffset+32]),
@@ -158,10 +169,10 @@ func ParsePositionRecord(row []byte, login uint64) (PositionSnapshot, error) {
 	identifier := binary.LittleEndian.Uint64(row[posIdentifierOffset : posIdentifierOffset+8])
 	ticket := identifier
 	if ticket == 0 {
-		ticket = binary.LittleEndian.Uint64(row[posFallbackTicketOffset : posFallbackTicketOffset+8])
+		ticket = nativeTicket
 	}
 	if ticket == 0 {
-		ticket = nativeTicket
+		ticket = binary.LittleEndian.Uint64(row[posFallbackTicketOffset : posFallbackTicketOffset+8])
 	}
 	if ticket == 0 {
 		return PositionSnapshot{}, &ParseDetailError{Reason: "position_ticket_missing", Err: ErrProtocolMismatch}
@@ -214,10 +225,10 @@ func ParseOrderRecord(row []byte, login uint64) (OrderSnapshot, error) {
 	}
 	ticket := binary.LittleEndian.Uint64(row[posIdentifierOffset : posIdentifierOffset+8])
 	if ticket == 0 {
-		ticket = binary.LittleEndian.Uint64(row[posFallbackTicketOffset : posFallbackTicketOffset+8])
+		ticket = binary.LittleEndian.Uint64(row[posNativeTicketOffset : posNativeTicketOffset+8])
 	}
 	if ticket == 0 {
-		ticket = binary.LittleEndian.Uint64(row[posNativeTicketOffset : posNativeTicketOffset+8])
+		ticket = binary.LittleEndian.Uint64(row[posFallbackTicketOffset : posFallbackTicketOffset+8])
 	}
 	if ticket == 0 {
 		return OrderSnapshot{}, &ParseDetailError{Reason: "order_ticket_missing", Err: ErrProtocolMismatch}

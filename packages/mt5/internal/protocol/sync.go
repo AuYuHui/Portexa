@@ -383,8 +383,15 @@ func parseEmbeddedRecords(payload []byte, start int, res *SyncResult) {
 			i := pos + rel
 			rec := payload[i : i+tailFromLogin]
 			symbol := decodeUTF16String(rec[posSymbolOffset-posLoginOffset : posSymbolEnd-posLoginOffset])
+			var nativeTicket uint64
+			if i >= posLoginOffset {
+				nativeTicket = binary.LittleEndian.Uint64(payload[i-posLoginOffset : i-posLoginOffset+8])
+			}
 			identifier := binary.LittleEndian.Uint64(rec[posIdentifierOffset-posLoginOffset : posIdentifierOffset-posLoginOffset+8])
 			ticket := identifier
+			if ticket == 0 {
+				ticket = nativeTicket
+			}
 			if ticket == 0 {
 				ticket = binary.LittleEndian.Uint64(rec[posFallbackTicketOffset-posLoginOffset : posFallbackTicketOffset-posLoginOffset+8])
 			}

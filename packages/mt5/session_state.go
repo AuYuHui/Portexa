@@ -356,6 +356,9 @@ func (st *sessionState) recalcPositionsLocked() {
 	for i := range st.positions {
 		p := &st.positions[i]
 		spec, hasSpec := st.symbolSpecs[p.Symbol]
+		if !st.hasRelevantQuoteLocked(p, spec, hasSpec, acctBase) {
+			continue
+		}
 		closePrice := p.CurrentPrice
 		if hasSpec && spec.SymbolID != 0 {
 			if q, ok := st.quotes[spec.SymbolID]; ok {
@@ -369,13 +372,6 @@ func (st *sessionState) recalcPositionsLocked() {
 		if closePrice <= 0 || p.VolumeUnits == 0 {
 			continue
 		}
-		cs := p.ContractSize
-		if cs <= 0 && hasSpec {
-			cs = spec.ContractSize
-		}
-		if cs <= 0 {
-			continue
-		}
 		dir := 1.0
 		if p.Side == 1 {
 			dir = -1.0
@@ -385,10 +381,14 @@ func (st *sessionState) recalcPositionsLocked() {
 		if rateProfit <= 0 {
 			continue
 		}
+		lots := float64(p.VolumeUnits) / 1e8
+		rawProfit, ok := calcPositionRawProfit(priceDiff, lots, p.ContractSize, spec, hasSpec, rateProfit)
+		if !ok {
+			continue
+		}
 		p.CurrentPrice = closePrice
 		p.RateProfit = rateProfit
 
-		rawProfit := priceDiff * (float64(p.VolumeUnits) / 1e8) * cs * rateProfit
 		ccyDigits := p.CurrencyDigits
 		if ccyDigits > 8 {
 			ccyDigits = 2
@@ -398,6 +398,46 @@ func (st *sessionState) recalcPositionsLocked() {
 		scale := math.Pow10(int(ccyDigits))
 		p.Profit = math.Round(rawProfit*scale) / scale
 	}
+}
+
+func (st *sessionState) hasRelevantQuoteLocked(p *Position, spec SymbolSpec, hasSpec bool, acctBase string) bool {
+	if !hasSpec || spec.SymbolID == 0 {
+		return false
+	}
+	if q, ok := st.quotes[spec.SymbolID]; ok {
+		if (p.Side == 0 && q.hasBid && q.bid > 0) || (p.Side == 1 && q.hasAsk && q.ask > 0) {
+			return true
+		}
+	}
+	if convSpec, ok := st.findConversionSpecLocked(spec, acctBase); ok && convSpec.SymbolID != 0 {
+		if q, hasQ := st.quotes[convSpec.SymbolID]; hasQ && ((q.hasBid && q.bid > 0) || (q.hasAsk && q.ask > 0)) {
+			return true
+		}
+	}
+	return false
+}
+
+func calcPositionRawProfit(priceDiff, lots, posContractSize float64, spec SymbolSpec, hasSpec bool, rateProfit float64) (float64, bool) {
+	if hasSpec {
+		switch spec.CalcMode {
+		case 0, 2, 4, 5: // Forex, CFD, CFDLeverage, ForexNoLeverage
+		case 1, 3, 0x21, 0x23, 0x24: // Futures, CFDIndex, ExchangeFutures/Options
+			if spec.TickSize > 0 && spec.TickValue > 0 {
+				return (priceDiff / spec.TickSize) * spec.TickValue * lots * rateProfit, true
+			}
+			return 0, false
+		default:
+			return 0, false
+		}
+	}
+	cs := posContractSize
+	if cs <= 0 && hasSpec {
+		cs = spec.ContractSize
+	}
+	if cs <= 0 {
+		return 0, false
+	}
+	return priceDiff * lots * cs * rateProfit, true
 }
 
 func (st *sessionState) resolveRateProfitLocked(
@@ -420,30 +460,44 @@ func (st *sessionState) resolveRateProfitLocked(
 		if q, hasQ := st.quotes[convSpec.SymbolID]; hasQ {
 			direct := strings.EqualFold(convSpec.CurrencyBase, spec.CurrencyProfit) &&
 				strings.EqualFold(convSpec.CurrencyProfit, acctBase)
+			var rawRate float64
 			if direct {
 				if priceDiff >= 0 && q.hasBid && q.bid > 0 {
-					return q.bid * centScale
-				}
-				if priceDiff < 0 && q.hasAsk && q.ask > 0 {
-					return q.ask * centScale
-				}
-				if q.hasBid && q.bid > 0 {
-					return q.bid * centScale
+					rawRate = q.bid
+				} else if priceDiff < 0 && q.hasAsk && q.ask > 0 {
+					rawRate = q.ask
+				} else if q.hasBid && q.bid > 0 {
+					rawRate = q.bid
 				}
 			} else {
 				if priceDiff >= 0 && q.hasAsk && q.ask > 0 {
-					return centScale / q.ask
+					rawRate = 1.0 / q.ask
+				} else if priceDiff < 0 && q.hasBid && q.bid > 0 {
+					rawRate = 1.0 / q.bid
+				} else if q.hasAsk && q.ask > 0 {
+					rawRate = 1.0 / q.ask
 				}
-				if priceDiff < 0 && q.hasBid && q.bid > 0 {
-					return centScale / q.bid
-				}
-				if q.hasAsk && q.ask > 0 {
-					return centScale / q.ask
-				}
+			}
+			if rawRate > 0 {
+				scale := inferCentScale(centScale, rawRate, p.RateProfit)
+				return rawRate * scale
 			}
 		}
 	}
 	return p.RateProfit
+}
+
+func inferCentScale(centScale, rawRate, existingRate float64) float64 {
+	if centScale != 1.0 || rawRate <= 0 || existingRate <= 0 {
+		return centScale
+	}
+	// Some cent brokers leave AccountRecord.Currency empty or "USD" while
+	// reporting cent-scaled RateProfit (100x). Preserve the 100x scale.
+	ratio := existingRate / rawRate
+	if ratio >= 50.0 && ratio <= 200.0 {
+		return 100.0
+	}
+	return 1.0
 }
 
 func (st *sessionState) findConversionSpecLocked(posSpec SymbolSpec, acctBase string) (SymbolSpec, bool) {
@@ -493,6 +547,8 @@ func accountBaseCurrency(currency string) (string, float64) {
 		return "USD", 100.0
 	case "EUC":
 		return "EUR", 100.0
+	case "GBC":
+		return "GBP", 100.0
 	case "":
 		return "USD", 1.0
 	default:

@@ -592,6 +592,80 @@ func TestSessionFloatingPnLUSDUSCCrossCurrency(t *testing.T) {
 			t.Fatalf("refreshed cross-currency PnL = %v, want 93.75", ev2.Snapshot.Positions[0].Profit)
 		}
 	})
+
+	// Subtest 3: Cent broker reporting empty/USD AccountRecord.Currency preserves 100x scale on cross-currency ticks,
+	// and ticks on one symbol never overwrite server-authoritative Profit on an unquoted position.
+	t.Run("CentAccountReportedAsUSD_AndUnquotedPreserved", func(t *testing.T) {
+		specs := []mt5.SymbolSpec{
+			{Symbol: "EURJPY.c", SymbolID: 411, Digits: 3, Point: 0.001, Multiply: 1000, ContractSize: 100000, CalcMode: 0, CurrencyBase: "EUR", CurrencyProfit: "JPY", CurrencyMargin: "EUR"},
+			{Symbol: "USDJPY.c", SymbolID: 412, Digits: 3, Point: 0.001, Multiply: 1000, ContractSize: 100000, CalcMode: 0, CurrencyBase: "USD", CurrencyProfit: "JPY", CurrencyMargin: "USD"},
+			{Symbol: "UNQUOTED.c", SymbolID: 413, Digits: 2, Point: 0.01, Multiply: 100, ContractSize: 10, CalcMode: 4, CurrencyBase: "XAG", CurrencyProfit: "USD", CurrencyMargin: "XAG"},
+		}
+		positions := []mt5.Position{
+			// Buy 0.01 lot EURJPY.c @ 160.000, server RateProfit = 100/150 (cent-scaled despite Currency=="")
+			{ID: 21, Identifier: 21, NativeTicket: 21, Symbol: "EURJPY.c", Side: 0, Digits: 3, VolumeUnits: 1_000_000, OpenPrice: 160.000, CurrentPrice: 160.000, RateProfit: 100.0 / 150.0, ContractSize: 100000.0, CurrencyDigits: 2},
+			// Unquoted position with server-authoritative Profit = -42.50
+			{ID: 22, Identifier: 22, NativeTicket: 22, Symbol: "UNQUOTED.c", Side: 1, Digits: 2, VolumeUnits: 1_000_000, OpenPrice: 30.00, CurrentPrice: 30.00, Profit: -42.50, Swap: -1.25, RateProfit: 100.0, ContractSize: 10.0, CurrencyDigits: 2},
+		}
+		srv := newMockMT5Server(t, login, pass, "", 50000.0, specs, positions)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		sess, err := mt5.OpenSession(ctx, srv.cfg(), mt5.SessionOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		if err := sess.Subscribe(ctx, []string{"EURJPY.c"}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Tick EURJPY.c Bid=161.500 (+1,500 JPY) and USDJPY.c Ask=160.000 -> 1500 * (100/160) = 937.50 USC.
+		_ = srv.sendTicksSpaceB([]protocol.TickRecord{
+			{SymbolID: 411, TimeSec: 1765000300, TimeMS: 1765000300000, Mask: 0xC1, HasBid: true, BidRaw: 161500},
+			{SymbolID: 412, TimeSec: 1765000300, TimeMS: 1765000300000, Mask: 0xC3, HasBid: true, HasAsk: true, BidRaw: 159980, AskRaw: 160000},
+		})
+		ev := waitEvent(t, sess.Events(), mt5.EventTick)
+		if ev.Snapshot.Positions[0].Profit != 937.50 {
+			t.Fatalf("cent cross-currency PnL = %v, want 937.50", ev.Snapshot.Positions[0].Profit)
+		}
+		if ev.Snapshot.Positions[1].Profit != -42.50 || ev.Snapshot.Positions[1].Swap != -1.25 {
+			t.Fatalf("unquoted position overwritten: %+v", ev.Snapshot.Positions[1])
+		}
+	})
+
+	// Subtest 4: 0x37(0x21) full close with partially cleared position block (login intact, symbol/vol zeroed)
+	// must still remove the position using Deal.Position without leaving a ghost position.
+	t.Run("Pump0x21_PartiallyClearedPositionBlockClosesCleanly", func(t *testing.T) {
+		specs := []mt5.SymbolSpec{
+			{Symbol: "XAUUSD.c", SymbolID: 421, Digits: 2, Point: 0.01, Multiply: 100, ContractSize: 1, CalcMode: 4, CurrencyBase: "XAU", CurrencyProfit: "USD", CurrencyMargin: "XAU"},
+		}
+		positions := []mt5.Position{
+			{ID: 7001, Identifier: 7001, NativeTicket: 7001, Symbol: "XAUUSD.c", Side: 0, Digits: 2, VolumeUnits: 1_000_000, OpenPrice: 3750.00, CurrentPrice: 3751.00, Profit: 1.00, RateProfit: 100.0, ContractSize: 1.0, CurrencyDigits: 2},
+		}
+		srv := newMockMT5Server(t, login, pass, "USC", 50000.0, specs, positions)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		sess, err := mt5.OpenSession(ctx, srv.cfg(), mt5.SessionOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+
+		closeDeal := historyTrade(login, 1765000400500)
+		binary.LittleEndian.PutUint64(closeDeal[0:8], 990001)
+		binary.LittleEndian.PutUint32(closeDeal[184:188], 1) // DealSell
+		binary.LittleEndian.PutUint32(closeDeal[188:192], 1) // EntryOut
+		binary.LittleEndian.PutUint64(closeDeal[288:296], 7001)
+		// Position block keeps login at +72, but symbol and volume are zeroed out.
+		partialPos := make([]byte, 672)
+		binary.LittleEndian.PutUint64(partialPos[72:80], login)
+		_ = srv.sendPumpSpaceC(buildPump0x21Payload(login, closeDeal, partialPos))
+
+		ev := waitEvent(t, sess.Events(), mt5.EventPosition)
+		if len(ev.Snapshot.Positions) != 0 {
+			t.Fatalf("expected closed position removed (no ghost), got %+v", ev.Snapshot.Positions)
+		}
+	})
 }
 
 func TestSessionKeepaliveMaintenanceAndReadTimeout(t *testing.T) {

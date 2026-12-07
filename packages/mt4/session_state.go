@@ -280,7 +280,8 @@ func (s *sessionState) resolveConvRate(order protocol.TradeInfo, spec protocol.S
 	// profit is in quote currency, converted to account currency by scale / closePrice.
 	if strings.EqualFold(spec.Currency, acctCurr) {
 		if closePrice > 0 {
-			return scale / closePrice
+			rawRate := 1.0 / closePrice
+			return rawRate * inferMT4CentScale(scale, rawRate, order.ConvRate)
 		}
 		return order.ConvRate
 	}
@@ -292,21 +293,34 @@ func (s *sessionState) resolveConvRate(order protocol.TradeInfo, spec protocol.S
 	positiveProfit := (closePrice-order.OpenPrice)*dir >= 0
 	for _, cand := range []string{profitCurr + acctCurr + suffix, profitCurr + acctCurr} {
 		if q, ok := s.quotes[cand]; ok && q.Time != 0 && q.Bid > 0 && q.Ask > 0 {
+			rawRate := q.Ask
 			if positiveProfit {
-				return q.Bid * scale
+				rawRate = q.Bid
 			}
-			return q.Ask * scale
+			return rawRate * inferMT4CentScale(scale, rawRate, order.ConvRate)
 		}
 	}
 	for _, cand := range []string{acctCurr + profitCurr + suffix, acctCurr + profitCurr} {
 		if q, ok := s.quotes[cand]; ok && q.Time != 0 && q.Bid > 0 && q.Ask > 0 {
+			rawRate := 1.0 / q.Bid
 			if positiveProfit {
-				return scale / q.Ask
+				rawRate = 1.0 / q.Ask
 			}
-			return scale / q.Bid
+			return rawRate * inferMT4CentScale(scale, rawRate, order.ConvRate)
 		}
 	}
 	return order.ConvRate
+}
+
+func inferMT4CentScale(scale, rawRate, existingRate float64) float64 {
+	if scale != 1.0 || rawRate <= 0 || existingRate <= 0 {
+		return scale
+	}
+	ratio := existingRate / rawRate
+	if ratio >= 50.0 && ratio <= 200.0 {
+		return 100.0
+	}
+	return 1.0
 }
 
 // applyTradeUpdates applies one 0x9b batch to open orders, balance/credit,
@@ -316,9 +330,12 @@ func (s *sessionState) applyTradeUpdates(updates []protocol.TradeUpdateRecord) (
 	balanceChanged := false
 
 	for _, upd := range updates {
+		isOpenTrade := upd.Trade.Command >= 0 && upd.Trade.Command <= 5 && upd.Trade.Time40 == 0
 		switch upd.Action {
 		case 0: // add
-			s.upsertOrder(upd.Trade)
+			if isOpenTrade {
+				s.upsertOrder(upd.Trade)
+			}
 		case 1: // delete / close
 			s.deleteOrder(upd.Trade.Ticket)
 			if upd.UpdatesBalance {
@@ -327,7 +344,7 @@ func (s *sessionState) applyTradeUpdates(updates []protocol.TradeUpdateRecord) (
 				s.account.Credit = upd.Credit
 			}
 		case 2: // modify
-			if upd.Trade.Time40 == 0 {
+			if isOpenTrade {
 				s.upsertOrder(upd.Trade)
 			} else {
 				s.deleteOrder(upd.Trade.Ticket)

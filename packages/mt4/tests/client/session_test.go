@@ -725,3 +725,85 @@ func TestSessionSlowConsumerConcurrentCloseAndZeroLeak(t *testing.T) {
 		t.Fatalf("possible goroutine leak: before=%d after=%d", baseGoroutines, after)
 	}
 }
+
+func TestSessionTradeUpdateFiltersBalanceAndCentUSDReportedCross(t *testing.T) {
+	symbols := support.BuildSymbolRecord(support.SymbolFixture{
+		Name: "USDJPY.c", Currency: "USD", Digits: 3, SymbolIndex: 21, CountOriginal: 1,
+		ProfitMode: protocol.ProfitModeForex, ContractSize: 1000, Point: 0.001,
+	})
+	// Cent broker reporting Currency="USD" while ConvRate is 100x cent-scaled (100/150).
+	acctBase := support.BuildAccountBase(support.AccountFixture{
+		Leverage: 500, Balance: 50000.0, Currency: "USD", GroupName: "SYNTH-CENT",
+	})
+	openTrade := support.BuildTradeRecord(support.TradeFixture{
+		Ticket: 7001, Symbol: "USDJPY.c", Digits: 3, Command: 0, VolumeHundredths: 100, // 1.00 lot
+		OpenTime: 1700000000, OpenPrice: 150.000, ClosePrice: 150.000, ConvRate: 100.0 / 150.0,
+		MarginRate: 100.0, Profit: 0.0, Swap: -1.25,
+	})
+
+	addr, peerDone := support.NewStreamServer(t, support.StreamServerOptions{
+		SymbolsPayload: symbols,
+		AccountBase:    acctBase,
+		InitialTrades:  openTrade,
+		Handler: func(peer *support.StreamPeer) error {
+			if op, _, err := peer.ReadClientCommand(); err != nil || op != protocol.OpcodeSubscribe {
+				return err
+			}
+			// 1. Send a 0x9b action=0 Balance (cmd=6) record and closed trade (CloseTime!=0):
+			//    neither may pollute Snapshot().Trades.
+			balRec := support.BuildTradeRecord(support.TradeFixture{
+				Ticket: 9901, Symbol: "", Digits: 2, Command: 6, VolumeHundredths: 0,
+				OpenTime: 1700000100, CloseTime: 1700000100, Profit: 100.0,
+			})
+			closedRec := support.BuildTradeRecord(support.TradeFixture{
+				Ticket: 9902, Symbol: "USDJPY.c", Digits: 3, Command: 0, VolumeHundredths: 100,
+				OpenTime: 1700000050, CloseTime: 1700000150, OpenPrice: 150.0, ClosePrice: 151.0, Profit: 5.0,
+			})
+			if err := peer.WritePush(support.EncodeTradeUpdates([]support.TradeUpdateWire{
+				{HeaderID: 1, Action: 0, Balance: 50100.0, Trade: balRec},
+				{HeaderID: 2, Action: 0, Balance: 50105.0, Trade: closedRec},
+			})); err != nil {
+				return err
+			}
+			// 2. Send a live tick Bid=160.000: (160-150)*1.00*1000*(100/160) = +6250.00 USC!
+			if err := peer.WritePush(support.EncodeTickBatch([]support.TickWire{
+				{SymbolIndex: 21, Time: 1700000200, Bid: 160.000, Ask: 160.020},
+			})); err != nil {
+				return err
+			}
+			op, _, err := peer.ReadClientCommand()
+			if err != nil || op != protocol.OpcodeDisconnect {
+				return err
+			}
+			return peer.WriteDisconnect()
+		},
+	})
+
+	sess, err := mt4.OpenSession(context.Background(), fixtureConfig(addr), mt4.SessionOptions{
+		CloseTimeout: 200 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("OpenSession failed: %v", err)
+	}
+	defer sess.Close()
+	if err := sess.Subscribe(context.Background(), []string{"USDJPY.c"}); err != nil {
+		t.Fatalf("Subscribe failed: %v", err)
+	}
+
+	_ = waitEvent(t, sess.Events(), mt4.EventTrade, 2*time.Second)
+	_ = waitEvent(t, sess.Events(), mt4.EventTick, 2*time.Second)
+
+	snap := sess.Snapshot()
+	if len(snap.Trades) != 1 || snap.Trades[0].Ticket != 7001 {
+		t.Fatalf("expected only open trade 7001 (balance/closed filtered), got %+v", snap.Trades)
+	}
+	if math.Abs(snap.Trades[0].Profit-6250.00) > 1e-6 {
+		t.Fatalf("USD-reported cent inverse-pair profit = %v, want 6250.00", snap.Trades[0].Profit)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if err := <-peerDone; err != nil {
+		t.Fatalf("peer error: %v", err)
+	}
+}

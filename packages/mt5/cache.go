@@ -211,6 +211,8 @@ func symbolSpecsFromProtocol(src map[string]protocol.SymbolSpec) map[string]Symb
 			Digits:         s.Digits,
 			Point:          s.Point,
 			Multiply:       s.Multiply,
+			TickValue:      s.TickValue,
+			TickSize:       s.TickSize,
 			ContractSize:   s.ContractSize,
 			CalcMode:       s.CalcMode,
 			CurrencyBase:   s.CurrencyBase,

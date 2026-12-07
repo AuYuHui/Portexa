@@ -73,6 +73,8 @@ type SymbolSpec struct {
 	Digits         uint32
 	Point          float64
 	Multiply       float64
+	TickValue      float64
+	TickSize       float64
 	ContractSize   float64
 	CalcMode       uint32
 	CurrencyBase   string
