@@ -61,7 +61,7 @@ func restSchedule(tx *gorm.DB, account storage.Account, snapshot *storage.Snapsh
 	// Cash-only/new accounts provide no market evidence. Recent published
 	// symbols can establish applicability; unknown/24h symbols opt out.
 	var recent []string
-	if err = currentHistory(tx, account.ID).Where("o.command IN (0,1) AND o.unit_revision=?", account.UnitRevision).
+	if err = currentHistory(tx, account.ID).Where("o.unit_revision=? AND o.command IN (0,1)", account.UnitRevision).
 		Order("o.event_time_wall DESC,o.ticket DESC").Limit(100).Pluck("o.symbol", &recent).Error; err != nil {
 		return interval, 0, err
 	}

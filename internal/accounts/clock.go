@@ -125,15 +125,32 @@ func (s *Service) PublishClock(ctx context.Context, job ClockJob, trades []Close
 		if err := tx.Model(&run).Updates(map[string]any{"state": "succeeded", "finished_at_ms": finished, "completion_reason": "complete"}).Error; err != nil {
 			return err
 		}
-		if err := tx.Model(&current).Updates(map[string]any{"next_clock_sync_at_ms": finished + int64((30*time.Second)/time.Millisecond), "clock_failure_count": 0, "clock_sync_paused": false}).Error; err != nil {
-			return err
-		}
 		var server storage.Server
 		if err := tx.First(&server, "id = ?", current.ServerID).Error; err != nil {
 			return err
 		}
-		return refreshClockCalibration(tx, &server, s.Now())
+		if err := refreshClockCalibration(tx, &server, s.Now()); err != nil {
+			return err
+		}
+		state, err := clockState(tx, server.ID)
+		if err != nil {
+			return err
+		}
+		nextDelay := stableClockSyncInterval(state, finished)
+		return tx.Model(&current).Updates(map[string]any{"next_clock_sync_at_ms": finished + nextDelay.Milliseconds(), "clock_failure_count": 0, "clock_sync_paused": false}).Error
 	})
+}
+
+func stableClockSyncInterval(state storage.ClockCalibration, finished int64) time.Duration {
+	if state.Status == "calibrated" && state.ExpiresAtMS != nil && *state.ExpiresAtMS-finished > (6*time.Hour).Milliseconds() {
+		if state.EvidenceCount >= 12 && state.EventWindowCount >= 6 {
+			return 30 * time.Minute
+		}
+		if state.EvidenceCount >= 6 && state.EventWindowCount >= 4 {
+			return 15 * time.Minute
+		}
+	}
+	return 30 * time.Second
 }
 
 func (s *Service) FailClock(ctx context.Context, job ClockJob, failure Failure) error {

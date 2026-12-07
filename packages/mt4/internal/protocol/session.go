@@ -37,14 +37,15 @@ type PhaseTiming struct {
 }
 
 type SessionOptions struct {
-	HistoryStart  uint32
-	HistoryEnd    uint32
-	HistoryWindow uint32
-	SymbolsDigest [16]byte
-	CachedSymbols []byte
-	GroupsDigest  [16]byte
-	CachedGroups  []byte
-	OnPhase       func(PhaseTiming)
+	HistoryStart       uint32
+	HistoryEnd         uint32
+	HistoryWindow      uint32
+	SymbolsDigest      [16]byte
+	CachedSymbols      []byte
+	CachedSymbolsIndex *SymbolIndex
+	GroupsDigest       [16]byte
+	CachedGroups       []byte
+	OnPhase            func(PhaseTiming)
 }
 
 type AccountInfo struct {
@@ -374,8 +375,14 @@ func ReadLiveAccountWithOptions(conn io.ReadWriter, response *InitialResponse, o
 	report("account", acctStarted, false, len(result.Account.Raw), nil)
 
 	marginStarted := time.Now()
-	if err := CalculateMargin(&result.Account, result.Symbols.Data); err != nil {
-		opErr := operationError("margin", err)
+	var marginErr error
+	if result.Symbols.CacheHit && options.CachedSymbolsIndex != nil {
+		marginErr = CalculateMarginWithIndex(&result.Account, options.CachedSymbolsIndex)
+	} else {
+		marginErr = CalculateMargin(&result.Account, result.Symbols.Data)
+	}
+	if marginErr != nil {
+		opErr := operationError("margin", marginErr)
 		report("margin", marginStarted, result.Symbols.CacheHit, 0, opErr)
 		return result, opErr
 	}

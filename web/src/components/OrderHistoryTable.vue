@@ -8,7 +8,7 @@ import type { ClosedOrder } from "../types/orderHistory";
 import Modal from "./Modal.vue";
 
 const props = defineProps<{ items: ClosedOrder[]; currency: string; protocol: "mt4" | "mt5" }>();
-const { t } = useI18n();
+const { t, locale } = useI18n();
 const selected = shallowRef<ClosedOrder>();
 const open = ref(false);
 function select(order: ClosedOrder) {
@@ -24,6 +24,26 @@ function closeTime(order: ClosedOrder, exact = false) {
     ? display + "." + String(order.close_time_ms % 1000).padStart(3, "0")
     : display;
 }
+const rows = computed(() => {
+  // Re-evaluate formatted times and labels when the active locale changes.
+  void locale.value;
+  const buyLabel = t("mt5.buy");
+  const sellLabel = t("mt5.sell");
+  return props.items.map((order) => {
+    const ticket = order.deal_ticket || order.order_ticket;
+    return {
+      order,
+      key: ticket,
+      sideLabel: order.side === "buy" ? buyLabel : sellLabel,
+      closedAt: closeTime(order),
+      netProfit: signedMoney(order.net_profit),
+      netProfitTone: profitTone(order.net_profit),
+      viewLabel: t("orderHistory.viewRow", { symbol: order.symbol, ticket }),
+      dealLabel: order.deal_ticket ? t("analytics.dealNumber", { ticket: order.deal_ticket }) : "",
+      lotsLabel: t("analytics.tradeLots", { lots: order.lots }),
+    };
+  });
+});
 const detailFields = computed(() => {
   const row = selected.value;
   if (!row) return [];
@@ -59,21 +79,21 @@ const detailFields = computed(() => {
         </tr>
       </thead>
       <tbody>
-        <tr v-for="order in items" :key="order.deal_ticket || order.order_ticket" data-history-row @click="select(order)">
+        <tr v-for="row in rows" :key="row.key" data-history-row @click="select(row.order)">
           <td>
-            <button type="button" class="text-button history-symbol" :aria-label="t('orderHistory.viewRow', { symbol: order.symbol, ticket: order.deal_ticket || order.order_ticket })" @click.stop="select(order)">
-              {{ order.symbol }}
+            <button type="button" class="text-button history-symbol" :aria-label="row.viewLabel" @click.stop="select(row.order)">
+              {{ row.order.symbol }}
             </button>
-            <small v-if="order.order_ticket" class="cell-note num">#{{ order.order_ticket }}</small>
-            <small v-if="order.deal_ticket" class="cell-note num">{{ t("analytics.dealNumber", { ticket: order.deal_ticket }) }}</small>
-            <small class="history-mobile">{{ order.side === "buy" ? t("mt5.buy") : t("mt5.sell") }} · {{ t("analytics.tradeLots", { lots: order.lots }) }}</small>
+            <small v-if="row.order.order_ticket" class="cell-note num">#{{ row.order.order_ticket }}</small>
+            <small v-if="row.order.deal_ticket" class="cell-note num">{{ row.dealLabel }}</small>
+            <small class="history-mobile">{{ row.sideLabel }} · {{ row.lotsLabel }}</small>
           </td>
-          <td class="history-desktop">{{ order.side === "buy" ? t("mt5.buy") : t("mt5.sell") }}</td>
-          <td class="history-desktop text-right num">{{ order.lots }}</td>
-          <td class="history-desktop num">{{ closeTime(order) }}</td>
+          <td class="history-desktop">{{ row.sideLabel }}</td>
+          <td class="history-desktop text-right num">{{ row.order.lots }}</td>
+          <td class="history-desktop num">{{ row.closedAt }}</td>
           <td class="text-right">
-            <strong class="num" :class="profitTone(order.net_profit)">{{ signedMoney(order.net_profit) }}</strong>
-            <small class="history-mobile num">{{ closeTime(order) }}</small>
+            <strong class="num" :class="row.netProfitTone">{{ row.netProfit }}</strong>
+            <small class="history-mobile num">{{ row.closedAt }}</small>
           </td>
         </tr>
       </tbody>

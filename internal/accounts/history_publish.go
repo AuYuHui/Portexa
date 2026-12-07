@@ -88,15 +88,26 @@ func sameHistoryFields(a, b storage.HistoryOrder) bool {
 		a.Profit.Equal(b.Profit) && a.Commission.Equal(b.Commission) && a.Swap.Equal(b.Swap) && a.Taxes.Equal(b.Taxes) && a.NetProfit.Equal(b.NetProfit)
 }
 
+const (
+	stageTxBatchSize     = 1000
+	stageInsertBatchSize = 500
+)
+
 func (s *Service) stageHistory(ctx context.Context, job HistoryJob, orders []storage.HistoryOrder) error {
-	for start := 0; start < len(orders); start += 100 {
-		batch := orders[start:min(start+100, len(orders))]
+	for start := 0; start < len(orders); start += stageTxBatchSize {
+		txBatch := orders[start:min(start+stageTxBatchSize, len(orders))]
 		if err := s.Store.Write(ctx, storage.Low, func(tx *gorm.DB) error {
 			var run storage.HistoryRun
 			if err := tx.First(&run, "id=? AND state='running'", job.Run.ID).Error; err != nil {
 				return err
 			}
-			return tx.Create(&batch).Error
+			for offset := 0; offset < len(txBatch); offset += stageInsertBatchSize {
+				chunk := txBatch[offset:min(offset+stageInsertBatchSize, len(txBatch))]
+				if err := tx.Create(&chunk).Error; err != nil {
+					return err
+				}
+			}
+			return nil
 		}); err != nil {
 			return err
 		}

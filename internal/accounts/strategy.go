@@ -3,9 +3,13 @@ package accounts
 import (
 	"context"
 	"math"
+	"slices"
 	"sort"
+	"sync"
+	"sync/atomic"
 
 	"github.com/shopspring/decimal"
+	"gorm.io/gorm"
 	"portexa/internal/storage"
 )
 
@@ -69,6 +73,262 @@ type StrategyView struct {
 	GridHistory     GridHistory     `json:"grid_history"`
 }
 
+type strategyCacheKey struct {
+	store     *storage.Store
+	accountID string
+}
+
+type strategyHistorySummary struct {
+	archetype        string
+	confidence       float64
+	tags             []string
+	basketExitRatio  float64
+	sltpRatio        float64
+	metrics          StrategyMetrics
+	gridHistory      GridHistory
+	maxHistoricLayer int
+}
+
+type strategyCacheEntry struct {
+	key          strategyCacheKey
+	unitRevision int64
+	analyticsRev int64
+	headCount    int64
+	headSumRev   int64
+	maxTicket    int64
+	summary      strategyHistorySummary
+	lastUsed     int64
+}
+
+const strategyCacheMaxEntries = 64
+
+type strategyLRUCache struct {
+	mu      sync.Mutex
+	entries map[strategyCacheKey]*strategyCacheEntry
+	clock   atomic.Int64
+}
+
+var strategyHistoryCache = &strategyLRUCache{
+	entries: make(map[strategyCacheKey]*strategyCacheEntry, strategyCacheMaxEntries),
+}
+
+func (c *strategyLRUCache) get(key strategyCacheKey) (*strategyCacheEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
+	if ok {
+		entry.lastUsed = c.clock.Add(1)
+	}
+	return entry, ok
+}
+
+func (c *strategyLRUCache) put(entry *strategyCacheEntry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry.lastUsed = c.clock.Add(1)
+	if _, exists := c.entries[entry.key]; !exists && len(c.entries) >= strategyCacheMaxEntries {
+		var oldestKey strategyCacheKey
+		var oldestTick int64
+		first := true
+		for k, v := range c.entries {
+			if first || v.lastUsed < oldestTick {
+				first = false
+				oldestKey = k
+				oldestTick = v.lastUsed
+			}
+		}
+		delete(c.entries, oldestKey)
+	}
+	c.entries[entry.key] = entry
+}
+
+func (c *strategyLRUCache) touchAnalyticsRev(key strategyCacheKey, unitRev, headCount, headSumRev, maxTicket, analyticsRev int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, ok := c.entries[key]; ok &&
+		entry.unitRevision == unitRev && entry.headCount == headCount &&
+		entry.headSumRev == headSumRev && entry.maxTicket == maxTicket {
+		entry.analyticsRev = analyticsRev
+		entry.lastUsed = c.clock.Add(1)
+	}
+}
+
+type historyHeadStamp struct {
+	Count     int64
+	SumRev    int64
+	MaxTicket int64
+}
+
+func readHistoryHeadStamp(read *gorm.DB, accountID string) (historyHeadStamp, error) {
+	var stamp historyHeadStamp
+	err := read.Raw(
+		"SELECT COUNT(*) AS count, COALESCE(SUM(revision), 0) AS sum_rev, COALESCE(MAX(ticket), 0) AS max_ticket FROM history_order_heads WHERE account_id = ?",
+		accountID,
+	).Scan(&stamp).Error
+	return stamp, err
+}
+
+func computeStrategyHistory(ctx context.Context, read *gorm.DB, accountID string) (strategyHistorySummary, error) {
+	summary := strategyHistorySummary{
+		tags:        make([]string, 0),
+		gridHistory: GridHistory{LayerDistribution: make([]LayerDist, 0)},
+	}
+	rows, err := currentHistory(read, accountID).
+		Where("o.command IN (0, 1)").
+		Select("o.event_time_wall,o.command,o.net_profit,o.commission,o.swap,o.sl,o.tp").
+		Rows()
+	if err != nil {
+		return summary, err
+	}
+	defer rows.Close()
+
+	var totalTrades int64
+	grossProfit := decimal.Zero
+	grossLoss := decimal.Zero
+	totalNet := decimal.Zero
+	totalComm := decimal.Zero
+	totalSwap := decimal.Zero
+	withSLTP := int64(0)
+
+	type cycleKey struct {
+		eventTime uint32
+		command   int32
+	}
+	cycleCounts := make(map[cycleKey]int)
+	cycleProfits := make(map[cycleKey]decimal.Decimal)
+
+	for rows.Next() {
+		totalTrades++
+		if totalTrades%1024 == 0 {
+			if err := ctx.Err(); err != nil {
+				return summary, err
+			}
+		}
+		var eventTime uint32
+		var command int32
+		var net, comm, swap, sl, tp decimal.Decimal
+		if err := rows.Scan(&eventTime, &command, &net, &comm, &swap, &sl, &tp); err != nil {
+			return summary, err
+		}
+		totalNet = totalNet.Add(net)
+		totalComm = totalComm.Add(comm)
+		totalSwap = totalSwap.Add(swap)
+
+		if net.GreaterThan(decimal.Zero) {
+			summary.metrics.WinCount++
+			grossProfit = grossProfit.Add(net)
+		} else if net.LessThan(decimal.Zero) {
+			summary.metrics.LossCount++
+			grossLoss = grossLoss.Add(net.Abs())
+		}
+
+		if sl.GreaterThan(decimal.Zero) || tp.GreaterThan(decimal.Zero) {
+			withSLTP++
+		}
+
+		key := cycleKey{eventTime: eventTime, command: command}
+		cycleCounts[key]++
+		cycleProfits[key] = cycleProfits[key].Add(net)
+	}
+	if err := rows.Err(); err != nil {
+		return summary, err
+	}
+
+	if totalTrades == 0 {
+		summary.archetype = "数据积累中"
+		summary.confidence = 0.5
+		return summary, nil
+	}
+
+	summary.metrics.TotalTrades = totalTrades
+	summary.metrics.GrossProfit = grossProfit
+	summary.metrics.GrossLoss = grossLoss
+	summary.metrics.NetProfit = totalNet
+	summary.metrics.TotalCommission = totalComm
+	summary.metrics.TotalSwap = totalSwap
+
+	summary.metrics.WinRate = math.Round(float64(summary.metrics.WinCount)/float64(totalTrades)*10000) / 100
+	summary.sltpRatio = math.Round(float64(withSLTP)/float64(totalTrades)*10000) / 100
+
+	if summary.metrics.LossCount > 0 && grossLoss.GreaterThan(decimal.Zero) {
+		summary.metrics.ProfitFactor, _ = grossProfit.DivRound(grossLoss, 2).Float64()
+	} else if grossProfit.GreaterThan(decimal.Zero) {
+		summary.metrics.ProfitFactor = 999.0
+	}
+
+	if summary.metrics.WinCount > 0 {
+		summary.metrics.AvgWin = grossProfit.DivRound(decimal.NewFromInt(summary.metrics.WinCount), 2)
+	}
+	if summary.metrics.LossCount > 0 {
+		summary.metrics.AvgLoss = grossLoss.DivRound(decimal.NewFromInt(summary.metrics.LossCount), 2)
+	}
+
+	// 统计一篮子平仓特征
+	multiCloseOrders := 0
+	winCycles := 0
+	layerFreq := make(map[int]int)
+	totalCycleProfit := decimal.Zero
+	maxLayer := 0
+
+	for key, count := range cycleCounts {
+		if count >= 2 {
+			multiCloseOrders += count
+		}
+		if count > maxLayer {
+			maxLayer = count
+		}
+		profit := cycleProfits[key]
+		totalCycleProfit = totalCycleProfit.Add(profit)
+		if profit.GreaterThanOrEqual(decimal.Zero) {
+			winCycles++
+		}
+		layerFreq[count]++
+	}
+
+	summary.maxHistoricLayer = maxLayer
+	summary.basketExitRatio = math.Round(float64(multiCloseOrders)/float64(totalTrades)*10000) / 100
+
+	totalCycles := len(cycleCounts)
+	summary.gridHistory.TotalCycles = totalCycles
+	summary.gridHistory.TotalCycleProfit = totalCycleProfit
+	if totalCycles > 0 {
+		summary.gridHistory.CycleWinRate = math.Round(float64(winCycles)/float64(totalCycles)*10000) / 100
+		summary.gridHistory.AvgCycleProfit = totalCycleProfit.DivRound(decimal.NewFromInt(int64(totalCycles)), 2)
+	}
+
+	layerDists := make([]LayerDist, 0, len(layerFreq))
+	for lyr, cnt := range layerFreq {
+		pct := 0.0
+		if totalCycles > 0 {
+			pct = math.Round(float64(cnt)/float64(totalCycles)*10000) / 100
+		}
+		layerDists = append(layerDists, LayerDist{Layer: lyr, Count: cnt, Percent: pct})
+	}
+	sort.Slice(layerDists, func(i, j int) bool {
+		return layerDists[i].Layer < layerDists[j].Layer
+	})
+	if len(layerDists) > 8 {
+		layerDists = layerDists[:8]
+	}
+	summary.gridHistory.LayerDistribution = layerDists
+
+	// 判定策略流派 Archetype
+	if summary.basketExitRatio > 40.0 {
+		summary.archetype = "双向循环网格 (Bidirectional Grid)"
+		summary.confidence = 0.95
+		summary.tags = []string{"一篮子组合平仓", "逆势补仓解套", "多空循环在市"}
+	} else if summary.sltpRatio > 60.0 {
+		summary.archetype = "固定风控/趋势突破 (Fixed Risk / Trend)"
+		summary.confidence = 0.85
+		summary.tags = []string{"预设硬SL/TP", "单笔独立风控"}
+	} else {
+		summary.archetype = "单单短线交易 (Scalper / Day Trade)"
+		summary.confidence = 0.70
+		summary.tags = []string{"高频进出", "软止损平仓"}
+	}
+	return summary, nil
+}
+
 func (s *Service) Strategy(ctx context.Context, id string) (StrategyView, error) {
 	view := StrategyView{
 		AccountID:   id,
@@ -87,13 +347,13 @@ func (s *Service) Strategy(ctx context.Context, id string) (StrategyView, error)
 		view.Currency = *account.Currency
 	}
 
-	// 1. 查询当前活跃持仓并计算活跃网格状态
+	// 1. 实时查询当前活跃持仓并计算活跃网格状态
 	var positions []storage.Position
 	if err := read.Where("account_id = ?", id).Order("open_time_wall ASC").Find(&positions).Error; err != nil {
 		return view, err
 	}
 
-	tradePositions := make([]storage.Position, 0)
+	tradePositions := make([]storage.Position, 0, len(positions))
 	for _, p := range positions {
 		if p.Command <= 1 {
 			tradePositions = append(tradePositions, p)
@@ -167,147 +427,58 @@ func (s *Service) Strategy(ctx context.Context, id string) (StrategyView, error)
 		}
 	}
 
-	// 2. 统计已结交易指标与一篮子平仓周期
-	var orders []storage.HistoryOrder
-	if err := read.Where("account_id = ? AND (command = 0 OR command = 1)", id).
-		Order("event_time_wall ASC").Find(&orders).Error; err != nil {
+	// 2. 缓存或重算已结交易指标与一篮子平仓周期
+	rev, err := analyticsRevision(read)
+	if err != nil {
 		return view, err
 	}
-
-	if len(orders) == 0 {
-		view.Archetype = "数据积累中"
-		view.Confidence = 0.5
-		return view, nil
-	}
-
-	view.Metrics.TotalTrades = int64(len(orders))
-	grossProfit := decimal.Zero
-	grossLoss := decimal.Zero
-	totalNet := decimal.Zero
-	totalComm := decimal.Zero
-	totalSwap := decimal.Zero
-	withSLTP := int64(0)
-
-	type cycleKey struct {
-		eventTime uint32
-		command   int32
-	}
-	cycleCounts := make(map[cycleKey]int)
-	cycleProfits := make(map[cycleKey]decimal.Decimal)
-
-	for _, o := range orders {
-		net := o.NetProfit
-		totalNet = totalNet.Add(net)
-		totalComm = totalComm.Add(o.Commission)
-		totalSwap = totalSwap.Add(o.Swap)
-
-		if net.GreaterThan(decimal.Zero) {
-			view.Metrics.WinCount++
-			grossProfit = grossProfit.Add(net)
-		} else if net.LessThan(decimal.Zero) {
-			view.Metrics.LossCount++
-			grossLoss = grossLoss.Add(net.Abs())
+	cacheKey := strategyCacheKey{store: s.Store, accountID: id}
+	var summary strategyHistorySummary
+	cachedHit := false
+	if cached, ok := strategyHistoryCache.get(cacheKey); ok && cached.unitRevision == account.UnitRevision {
+		if cached.analyticsRev == rev {
+			summary = cached.summary
+			cachedHit = true
+		} else {
+			stamp, err := readHistoryHeadStamp(read, id)
+			if err != nil {
+				return view, err
+			}
+			if cached.headCount == stamp.Count && cached.headSumRev == stamp.SumRev && cached.maxTicket == stamp.MaxTicket {
+				strategyHistoryCache.touchAnalyticsRev(cacheKey, account.UnitRevision, stamp.Count, stamp.SumRev, stamp.MaxTicket, rev)
+				summary = cached.summary
+				cachedHit = true
+			}
 		}
-
-		if o.SL.GreaterThan(decimal.Zero) || o.TP.GreaterThan(decimal.Zero) {
-			withSLTP++
+	}
+	if !cachedHit {
+		stamp, err := readHistoryHeadStamp(read, id)
+		if err != nil {
+			return view, err
 		}
-
-		key := cycleKey{eventTime: o.EventTimeWall, command: o.Command}
-		cycleCounts[key]++
-		cycleProfits[key] = cycleProfits[key].Add(net)
-	}
-
-	view.Metrics.GrossProfit = grossProfit
-	view.Metrics.GrossLoss = grossLoss
-	view.Metrics.NetProfit = totalNet
-	view.Metrics.TotalCommission = totalComm
-	view.Metrics.TotalSwap = totalSwap
-
-	if view.Metrics.TotalTrades > 0 {
-		view.Metrics.WinRate = math.Round(float64(view.Metrics.WinCount)/float64(view.Metrics.TotalTrades)*10000) / 100
-		view.SLTPRatio = math.Round(float64(withSLTP)/float64(view.Metrics.TotalTrades)*10000) / 100
-	}
-
-	if view.Metrics.LossCount > 0 && grossLoss.GreaterThan(decimal.Zero) {
-		view.Metrics.ProfitFactor, _ = grossProfit.DivRound(grossLoss, 2).Float64()
-	} else if grossProfit.GreaterThan(decimal.Zero) {
-		view.Metrics.ProfitFactor = 999.0
-	}
-
-	if view.Metrics.WinCount > 0 {
-		view.Metrics.AvgWin = grossProfit.DivRound(decimal.NewFromInt(view.Metrics.WinCount), 2)
-	}
-	if view.Metrics.LossCount > 0 {
-		view.Metrics.AvgLoss = grossLoss.DivRound(decimal.NewFromInt(view.Metrics.LossCount), 2)
-	}
-
-	// 3. 统计一篮子平仓特征
-	multiCloseOrders := 0
-	winCycles := 0
-	layerFreq := make(map[int]int)
-	totalCycleProfit := decimal.Zero
-	maxLayer := 0
-
-	for key, count := range cycleCounts {
-		if count >= 2 {
-			multiCloseOrders += count
+		summary, err = computeStrategyHistory(ctx, read, id)
+		if err != nil {
+			return view, err
 		}
-		if count > maxLayer {
-			maxLayer = count
-		}
-		profit := cycleProfits[key]
-		totalCycleProfit = totalCycleProfit.Add(profit)
-		if profit.GreaterThanOrEqual(decimal.Zero) {
-			winCycles++
-		}
-		layerFreq[count]++
+		strategyHistoryCache.put(&strategyCacheEntry{
+			key:          cacheKey,
+			unitRevision: account.UnitRevision,
+			analyticsRev: rev,
+			headCount:    stamp.Count,
+			headSumRev:   stamp.SumRev,
+			maxTicket:    stamp.MaxTicket,
+			summary:      summary,
+		})
 	}
 
-	view.ActiveGrid.MaxHistoricLayer = maxLayer
-
-	if view.Metrics.TotalTrades > 0 {
-		view.BasketExitRatio = math.Round(float64(multiCloseOrders)/float64(view.Metrics.TotalTrades)*10000) / 100
-	}
-
-	totalCycles := len(cycleCounts)
-	view.GridHistory.TotalCycles = totalCycles
-	view.GridHistory.TotalCycleProfit = totalCycleProfit
-	if totalCycles > 0 {
-		view.GridHistory.CycleWinRate = math.Round(float64(winCycles)/float64(totalCycles)*10000) / 100
-		view.GridHistory.AvgCycleProfit = totalCycleProfit.DivRound(decimal.NewFromInt(int64(totalCycles)), 2)
-	}
-
-	layerDists := make([]LayerDist, 0, len(layerFreq))
-	for lyr, cnt := range layerFreq {
-		pct := 0.0
-		if totalCycles > 0 {
-			pct = math.Round(float64(cnt)/float64(totalCycles)*10000) / 100
-		}
-		layerDists = append(layerDists, LayerDist{Layer: lyr, Count: cnt, Percent: pct})
-	}
-	sort.Slice(layerDists, func(i, j int) bool {
-		return layerDists[i].Layer < layerDists[j].Layer
-	})
-	if len(layerDists) > 8 {
-		layerDists = layerDists[:8]
-	}
-	view.GridHistory.LayerDistribution = layerDists
-
-	// 4. 判定策略流派 Archetype
-	if view.BasketExitRatio > 40.0 {
-		view.Archetype = "双向循环网格 (Bidirectional Grid)"
-		view.Confidence = 0.95
-		view.Tags = append(view.Tags, "一篮子组合平仓", "逆势补仓解套", "多空循环在市")
-	} else if view.SLTPRatio > 60.0 {
-		view.Archetype = "固定风控/趋势突破 (Fixed Risk / Trend)"
-		view.Confidence = 0.85
-		view.Tags = append(view.Tags, "预设硬SL/TP", "单笔独立风控")
-	} else {
-		view.Archetype = "单单短线交易 (Scalper / Day Trade)"
-		view.Confidence = 0.70
-		view.Tags = append(view.Tags, "高频进出", "软止损平仓")
-	}
-
+	view.Archetype = summary.archetype
+	view.Confidence = summary.confidence
+	view.Tags = slices.Clone(summary.tags)
+	view.BasketExitRatio = summary.basketExitRatio
+	view.SLTPRatio = summary.sltpRatio
+	view.Metrics = summary.metrics
+	view.ActiveGrid.MaxHistoricLayer = summary.maxHistoricLayer
+	view.GridHistory = summary.gridHistory
+	view.GridHistory.LayerDistribution = slices.Clone(summary.gridHistory.LayerDistribution)
 	return view, nil
 }

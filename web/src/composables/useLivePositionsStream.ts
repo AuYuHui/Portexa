@@ -11,6 +11,7 @@ import {
   type ShallowRef,
 } from "vue";
 import { api, APIError, notifySessionExpired } from "../api";
+import type { Position } from "../types";
 import type {
   LiveConnectionState,
   LivePositions,
@@ -48,6 +49,7 @@ export interface UseLivePositionsStreamOptions {
 
 export interface UseLivePositionsStreamReturn {
   data: ShallowRef<LivePositions | null>;
+  items: ShallowRef<Position[]>;
   error: ShallowRef<Error | null>;
   errorCode: Ref<string | null>;
   isPending: ComputedRef<boolean>;
@@ -149,6 +151,7 @@ export function useLivePositionsStream(
   const isVisible = options.visibility ?? internalVisible;
 
   const data = shallowRef<LivePositions | null>(null);
+  const items = shallowRef<Position[]>([]);
   const error = shallowRef<Error | null>(null);
   const errorCode = ref<string | null>(null);
   const transport = ref<LiveTransport>("idle");
@@ -258,6 +261,9 @@ export function useLivePositionsStream(
   function applySnapshot(payload: LivePositions) {
     if (payload.account_id !== currentAccountId.value) return;
     data.value = payload;
+    if (items.value !== payload.items && (items.value.length > 0 || payload.items.length > 0)) {
+      items.value = payload.items;
+    }
     streamMode.value = inferStreamMode(payload);
     if (payload.cadence_ms !== undefined) {
       cadenceMs.value = payload.cadence_ms;
@@ -446,15 +452,25 @@ export function useLivePositionsStream(
       cadenceMs.value = payload.cadence_ms ?? null;
       lastEventAtMs.value = payload.server_time_ms || now();
       if (data.value && data.value.account_id === accountId) {
-        data.value = {
-          ...data.value,
-          sync_enabled: payload.sync_enabled,
-          sync_state: payload.sync_state,
-          market_rest: payload.market_rest,
-          stale: payload.stale,
-          stream_mode: payload.stream_mode,
-          cadence_ms: payload.cadence_ms,
-        };
+        const current = data.value;
+        const statusChanged =
+          current.sync_enabled !== payload.sync_enabled
+          || current.sync_state !== payload.sync_state
+          || current.market_rest !== payload.market_rest
+          || current.stale !== payload.stale
+          || current.stream_mode !== payload.stream_mode
+          || current.cadence_ms !== payload.cadence_ms;
+        if (statusChanged) {
+          data.value = {
+            ...current,
+            sync_enabled: payload.sync_enabled,
+            sync_state: payload.sync_state,
+            market_rest: payload.market_rest,
+            stale: payload.stale,
+            stream_mode: payload.stream_mode,
+            cadence_ms: payload.cadence_ms,
+          };
+        }
       }
       error.value = null;
       errorCode.value = null;
@@ -528,6 +544,7 @@ export function useLivePositionsStream(
     (next, prev) => {
       if (next !== prev) {
         data.value = null;
+        if (items.value.length > 0) items.value = [];
         error.value = null;
         errorCode.value = null;
         terminalError.value = null;
@@ -588,6 +605,7 @@ export function useLivePositionsStream(
 
   return {
     data,
+    items,
     error,
     errorCode,
     isPending,

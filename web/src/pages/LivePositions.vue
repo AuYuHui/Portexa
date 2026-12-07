@@ -7,7 +7,7 @@ import { localizeMessage } from "../i18n";
 import { signedMoney } from "../format";
 import { useOrderAccount } from "../composables/useOrderAccount";
 import { useLivePositionsStream } from "../composables/useLivePositionsStream";
-import { filterLivePositions } from "../composables/livePositionsFilter";
+import { filterLivePositionItems } from "../composables/livePositionsFilter";
 import OrderAccountSelect from "../components/OrderAccountSelect.vue";
 import LivePositionRows from "../components/LivePositionRows.vue";
 import LiveStreamBadge from "../components/LiveStreamBadge.vue";
@@ -28,6 +28,7 @@ const filtered = computed(() => Boolean(symbol.value || side.value || lossOnly.v
 
 const {
   data: rawData,
+  items: liveItems,
   error,
   errorCode,
   isPending,
@@ -37,15 +38,25 @@ const {
   reconnect,
 } = useLivePositionsStream({ accountId });
 
-const data = computed(() =>
-  rawData.value
-    ? filterLivePositions(rawData.value, {
-      symbol: symbol.value,
-      side: side.value,
-      lossOnly: lossOnly.value,
-    })
-    : null,
-);
+const filteredSlice = computed(() => {
+  if (!filtered.value) return null;
+  return filterLivePositionItems(liveItems.value, {
+    symbol: symbol.value,
+    side: side.value,
+    lossOnly: lossOnly.value,
+  });
+});
+
+const data = computed(() => {
+  const raw = rawData.value;
+  if (!raw) return null;
+  if (raw.observed_to_ms === null || !filteredSlice.value) return raw;
+  return {
+    ...raw,
+    items: filteredSlice.value.items,
+    filtered_net_profit: filteredSlice.value.filtered_net_profit,
+  };
+});
 
 const showSyncStatusBadge = computed(() => {
   const value = data.value;
@@ -80,7 +91,9 @@ watch(accountId, () => {
 }, { flush: "sync" });
 
 watch(rawData, (value) => {
-  if (value?.account_id === accountId.value) symbols.value = value.symbols;
+  if (value?.account_id === accountId.value && symbols.value !== value.symbols) {
+    symbols.value = value.symbols;
+  }
 }, { immediate: true });
 
 const symbolOptions = computed(() => symbol.value && !symbols.value.includes(symbol.value)

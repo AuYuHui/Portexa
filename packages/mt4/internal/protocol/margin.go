@@ -16,7 +16,48 @@ type marginSymbol struct {
 }
 
 type marginSide struct{ volume, price, rate float64 }
-type marginPosition struct{ buy, sell marginSide }
+type marginPosition struct {
+	buy, sell marginSide
+	config    marginSymbol
+	found     bool
+}
+
+// SymbolIndex caches parsed per-symbol margin configurations indexed by symbol
+// name. It is immutable after construction and safe for concurrent reads.
+type SymbolIndex struct {
+	byName map[string]marginSymbol
+}
+
+// BuildSymbolIndex parses a validated Symbols (0x08) table into an immutable
+// lookup index so repeated margin calculations avoid rescanning the full table.
+func BuildSymbolIndex(symbols []byte) (*SymbolIndex, error) {
+	if len(symbols)%SymbolStride != 0 {
+		return nil, errors.New("margin configuration has an invalid boundary")
+	}
+	byName := make(map[string]marginSymbol, len(symbols)/SymbolStride)
+	for off := 0; off < len(symbols); off += SymbolStride {
+		rec := symbols[off : off+SymbolStride]
+		name := rec[:12]
+		if end := bytes.IndexByte(name, 0); end >= 0 {
+			name = name[:end]
+		}
+		byName[string(name)] = parseMarginSymbol(rec)
+	}
+	return &SymbolIndex{byName: byName}, nil
+}
+
+func parseMarginSymbol(data []byte) marginSymbol {
+	return marginSymbol{
+		mode:        binary.LittleEndian.Uint32(data[0x6c8:]),
+		contract:    moneyAt(data, 0x6a8),
+		tickValue:   moneyAt(data, 0x6b0),
+		tickSize:    moneyAt(data, 0x6b8),
+		initial:     moneyAt(data, 0x6d0),
+		maintenance: moneyAt(data, 0x6d8),
+		hedged:      moneyAt(data, 0x6e0),
+		divider:     moneyAt(data, 0x6e8),
+	}
+}
 
 func moneyAt(data []byte, offset int) float64 {
 	return math.Float64frombits(binary.LittleEndian.Uint64(data[offset:]))
@@ -26,13 +67,72 @@ func moneyAt(data []byte, offset int) float64 {
 // margin modes. Prices and conversion rates come from the same account block;
 // it does not mix in a later quote or infer margin from balance/equity.
 func CalculateMargin(account *AccountInfo, symbols []byte) error {
-	positions := map[string]*marginPosition{}
+	positions, err := collectMarginPositions(account)
+	if err != nil {
+		return err
+	}
+	if len(positions) == 0 {
+		account.MarginAvailable = true
+		return nil
+	}
+	if len(account.Raw) < AccountBaseSize || len(symbols)%SymbolStride != 0 {
+		return errors.New("margin configuration has an invalid boundary")
+	}
+	// Scan backward so duplicate symbol names retain the last entry's config
+	// while stopping early once all open position symbols are resolved,
+	// without allocating a full-table map or per-symbol strings.
+	remaining := len(positions)
+	for off := len(symbols) - SymbolStride; off >= 0 && remaining > 0; off -= SymbolStride {
+		rec := symbols[off : off+SymbolStride]
+		name := rec[:12]
+		if end := bytes.IndexByte(name, 0); end >= 0 {
+			name = name[:end]
+		}
+		if p, needed := positions[string(name)]; needed && !p.found {
+			p.config = parseMarginSymbol(rec)
+			p.found = true
+			remaining--
+		}
+	}
+	return finalizeMargin(account, positions)
+}
+
+// CalculateMarginWithIndex computes account margin using a prebuilt SymbolIndex
+// instead of scanning the raw Symbols (0x08) byte slice.
+func CalculateMarginWithIndex(account *AccountInfo, index *SymbolIndex) error {
+	positions, err := collectMarginPositions(account)
+	if err != nil {
+		return err
+	}
+	if len(positions) == 0 {
+		account.MarginAvailable = true
+		return nil
+	}
+	if len(account.Raw) < AccountBaseSize {
+		return errors.New("margin configuration has an invalid boundary")
+	}
+	if index != nil {
+		for name, p := range positions {
+			if cfg, found := index.byName[name]; found {
+				p.config = cfg
+				p.found = true
+			}
+		}
+	}
+	return finalizeMargin(account, positions)
+}
+
+func collectMarginPositions(account *AccountInfo) (map[string]*marginPosition, error) {
+	var positions map[string]*marginPosition
 	for _, order := range account.Orders {
 		if order.Command != 0 && order.Command != 1 {
 			continue
 		}
 		if order.Symbol == "" || order.VolumeHundredths <= 0 || order.MarginRate <= 0 {
-			return errors.New("position has no usable margin conversion rate or volume")
+			return nil, errors.New("position has no usable margin conversion rate or volume")
+		}
+		if positions == nil {
+			positions = make(map[string]*marginPosition, 4)
 		}
 		p := positions[order.Symbol]
 		if p == nil {
@@ -48,22 +148,10 @@ func CalculateMargin(account *AccountInfo, symbols []byte) error {
 		side.price += volume * order.OpenPrice
 		side.rate += volume * order.MarginRate
 	}
-	if len(positions) == 0 {
-		account.MarginAvailable = true
-		return nil
-	}
-	if len(account.Raw) < AccountBaseSize || len(symbols)%1936 != 0 {
-		return errors.New("margin configuration has an invalid boundary")
-	}
-	configs := map[string][]byte{}
-	for len(symbols) > 0 {
-		name := symbols[:12]
-		if end := bytes.IndexByte(name, 0); end >= 0 {
-			name = name[:end]
-		}
-		configs[string(name)] = symbols[:1936]
-		symbols = symbols[1936:]
-	}
+	return positions, nil
+}
+
+func finalizeMargin(account *AccountInfo, positions map[string]*marginPosition) error {
 	// The symbol manager stores the copied group at +0x10; its overrides at
 	// +0x10a8 and count at +0x34a8 map to these account wire offsets.
 	overrides := binary.LittleEndian.Uint32(account.Raw[0x34f0:])
@@ -78,15 +166,11 @@ func CalculateMargin(account *AccountInfo, symbols []byte) error {
 	sort.Strings(names)
 	total := 0.0
 	for _, name := range names {
-		data, found := configs[name]
-		if !found {
+		p := positions[name]
+		if !p.found {
 			return fmt.Errorf("%w: missing position symbol configuration", ErrUnsupportedProtocol)
 		}
-		config := marginSymbol{
-			mode:     binary.LittleEndian.Uint32(data[0x6c8:]),
-			contract: moneyAt(data, 0x6a8), tickValue: moneyAt(data, 0x6b0), tickSize: moneyAt(data, 0x6b8),
-			initial: moneyAt(data, 0x6d0), maintenance: moneyAt(data, 0x6d8), hedged: moneyAt(data, 0x6e0), divider: moneyAt(data, 0x6e8),
-		}
+		config := p.config
 		for index := uint32(0); index < overrides; index++ {
 			row := account.Raw[0x10f0+int(index)*72:][:72]
 			label := row[:12]
@@ -100,7 +184,7 @@ func CalculateMargin(account *AccountInfo, symbols []byte) error {
 				break
 			}
 		}
-		value, err := symbolMargin(config, *positions[name], float64(account.Leverage), largestSide)
+		value, err := symbolMargin(config, *p, float64(account.Leverage), largestSide)
 		if err != nil {
 			return err
 		}
@@ -118,7 +202,8 @@ func symbolMargin(config marginSymbol, position marginPosition, leverage float64
 	if config.mode > 4 {
 		return 0, fmt.Errorf("%w: margin mode", ErrUnsupportedProtocol)
 	}
-	for _, value := range []float64{config.contract, config.tickValue, config.tickSize, config.initial, config.maintenance, config.hedged, config.divider} {
+	values := [7]float64{config.contract, config.tickValue, config.tickSize, config.initial, config.maintenance, config.hedged, config.divider}
+	for _, value := range values {
 		if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
 			return 0, errors.New("invalid margin configuration value")
 		}

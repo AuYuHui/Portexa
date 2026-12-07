@@ -28,11 +28,13 @@ func historicalTimeEntries(ctx context.Context, tx *gorm.DB, server storage.Serv
 	var windows []timeRuleEntry
 	if measured {
 		var observations []storage.ClockObservation
+		lookbackMS := clockEvidenceLookback.Milliseconds()
+		upperMS := to + lookbackMS
 		if err := tx.WithContext(ctx).Table("trade_clock_observations AS o").Select("o.*").
 			Joins("JOIN accounts AS a ON a.id=o.account_id AND a.server_id=o.server_id AND a.config_version=o.config_version AND COALESCE(NULLIF(a.last_collection_endpoint_id, ''), a.pinned_endpoint_id)=o.endpoint_id").
 			Joins("JOIN server_endpoints AS e ON e.id=o.endpoint_id AND e.state='reviewed'").
-			Where("o.server_id=? AND o.state='accepted' AND a.removed_at_ms IS NULL AND o.window_to_ms>? AND o.checked_at_ms<?",
-				server.ID, from-clockEvidenceLookback.Milliseconds(), to+clockEvidenceLookback.Milliseconds()).
+			Where("o.server_id=? AND o.state='accepted' AND a.removed_at_ms IS NULL AND o.window_to_ms>? AND o.window_to_ms<=? AND o.checked_at_ms<?",
+				server.ID, from-lookbackMS, upperMS, upperMS).
 			Order("o.checked_at_ms,o.window_to_ms,o.id").Limit(50_001).Find(&observations).Error; err != nil {
 			return nil, "", err
 		}
@@ -82,7 +84,7 @@ func historicalTimeEntries(ctx context.Context, tx *gorm.DB, server storage.Serv
 			entry.location = zone
 			continue
 		}
-		zone, err := time.LoadLocation(entry.Zone)
+		zone, err := loadCachedLocation(entry.Zone)
 		if err == nil {
 			locations[entry.Zone], entry.location = zone, zone
 		}
@@ -98,13 +100,14 @@ type clockEvidenceEvent struct {
 }
 
 func measuredTimeWindows(ctx context.Context, server storage.Server, observations []storage.ClockObservation) ([]timeRuleEntry, error) {
-	events := []clockEvidenceEvent{}
+	events := make([]clockEvidenceEvent, 0, len(observations)*2)
+	officialRule, hasOfficial := officialClockRule(server)
 	for i, o := range observations {
 		if o.OffsetMinutes == nil || o.CheckedAtMS == nil || *o.CheckedAtMS < o.WindowToMS ||
-			!sameOfficialClockPeriod(server, time.UnixMilli(o.WindowFromMS), time.UnixMilli(o.WindowToMS)) {
+			!sameOfficialClockRulePeriod(officialRule, hasOfficial, time.UnixMilli(o.WindowFromMS), time.UnixMilli(o.WindowToMS)) {
 			continue
 		}
-		until := clockEvidenceExpiry(server, o)
+		until := clockEvidenceExpiryWithRule(officialRule, hasOfficial, o)
 		if *o.CheckedAtMS < until {
 			events = append(events, clockEvidenceEvent{at: *o.CheckedAtMS, index: i}, clockEvidenceEvent{at: until, index: i, remove: true})
 		}
@@ -206,14 +209,19 @@ func eventWallRanges(entries []timeRuleEntry, from, to int64) [][2]int64 {
 			ranges = append(ranges, [2]int64{cursor - 12*int64(time.Hour/time.Millisecond), a + 14*int64(time.Hour/time.Millisecond)})
 		}
 		lo, hi := 14*3600, -12*3600
-		for at := a; ; at = min(at+int64(6*time.Hour/time.Millisecond), b-1) {
-			zone, _, err := serverLocation(entry, time.UnixMilli(at))
-			if err == nil {
-				_, seconds := time.UnixMilli(at).In(zone).Zone()
-				lo, hi = min(lo, seconds), max(hi, seconds)
-			}
-			if at == b-1 {
-				break
+		if entry.Kind == "observed_offset" && entry.PolicyID == "trade-events-v1" && entry.OffsetMinutes >= -720 && entry.OffsetMinutes <= 840 && entry.OffsetMinutes%15 == 0 {
+			seconds := entry.OffsetMinutes * 60
+			lo, hi = seconds, seconds
+		} else {
+			for at := a; ; at = min(at+int64(6*time.Hour/time.Millisecond), b-1) {
+				zone, _, err := serverLocation(entry, time.UnixMilli(at))
+				if err == nil {
+					_, seconds := time.UnixMilli(at).In(zone).Zone()
+					lo, hi = min(lo, seconds), max(hi, seconds)
+				}
+				if at == b-1 {
+					break
+				}
 			}
 		}
 		if lo <= hi {

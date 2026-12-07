@@ -288,13 +288,27 @@ func TestAnalyticsHTTPAuthorizationValidationActivityAndReadFencing(t *testing.T
 	if w := request(s, "GET", activity, "", cookie, "", ""); w.Code != 200 {
 		t.Fatal(w.Code, w.Body)
 	}
-	// Mutate source evidence between bounded read pages. A mixed report is rejected.
+	// Mutate source evidence during an active read transaction. WAL snapshot
+	// isolation must return a consistent report at the snapshot revision without
+	// false 409 failures or mixed data.
+	var expectedRev int64
+	if err := f.Store.Write(t.Context(), storage.High, func(write *gorm.DB) error {
+		return write.Exec("UPDATE analytics_revision SET revision=revision+1 WHERE id=1").Error
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Store.Read.Table("analytics_revision").Where("id=1").Pluck("revision", &expectedRev).Error; err != nil {
+		t.Fatal(err)
+	}
 	changed := false
 	callback := "synthetic_analytics_revision"
 	if err := f.Store.Read.Callback().Query().After("gorm:query").Register(callback, func(tx *gorm.DB) {
 		if !changed && tx.Statement.Table == "accounts" {
 			changed = true
 			_ = f.Store.Write(t.Context(), storage.High, func(write *gorm.DB) error {
+				if err := write.Model(&storage.Account{}).Where("id=?", a.ID).Update("label", "MidReadMutated").Error; err != nil {
+					return err
+				}
 				return write.Exec("UPDATE analytics_revision SET revision=revision+1 WHERE id=1").Error
 			})
 		}
@@ -302,8 +316,32 @@ func TestAnalyticsHTTPAuthorizationValidationActivityAndReadFencing(t *testing.T
 		t.Fatal(err)
 	}
 	defer f.Store.Read.Callback().Query().Remove(callback)
-	if w := request(s, "GET", base, "", cookie, "", ""); w.Code != 409 {
-		t.Fatal("mixed revision report accepted", w.Code, w.Body)
+	w := request(s, "GET", base, "", cookie, "", "")
+	if w.Code != 200 {
+		t.Fatalf("concurrent write caused false error: %d %s", w.Code, w.Body)
+	}
+	if !changed {
+		t.Fatal("expected concurrent write callback to fire during read transaction")
+	}
+	var report accounts.AnalyticsReport
+	if err := json.Unmarshal(w.Body.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.SourceRevision != expectedRev || report.Result.Label != a.Label {
+		t.Fatalf("snapshot mixed concurrent write: rev=%d want=%d label=%q want=%q",
+			report.SourceRevision, expectedRev, report.Result.Label, a.Label)
+	}
+	wAfter := request(s, "GET", base, "", cookie, "", "")
+	if wAfter.Code != 200 {
+		t.Fatalf("post-write request failed: %d %s", wAfter.Code, wAfter.Body)
+	}
+	var afterReport accounts.AnalyticsReport
+	if err := json.Unmarshal(wAfter.Body.Bytes(), &afterReport); err != nil {
+		t.Fatal(err)
+	}
+	if afterReport.SourceRevision <= expectedRev || afterReport.Result.Label != "MidReadMutated" {
+		t.Fatalf("post-write request missed updated revision: rev=%d label=%q",
+			afterReport.SourceRevision, afterReport.Result.Label)
 	}
 }
 

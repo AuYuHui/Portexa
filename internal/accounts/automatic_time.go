@@ -6,11 +6,49 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"gorm.io/gorm"
 	"portexa/internal/storage"
 )
+
+type cachedFixedZone struct {
+	loc   *time.Location
+	label string
+}
+
+var (
+	ianaLocationCache sync.Map // map[string]*time.Location
+	fixedZoneCache    sync.Map // map[int]cachedFixedZone
+)
+
+func loadCachedLocation(name string) (*time.Location, error) {
+	if cached, ok := ianaLocationCache.Load(name); ok {
+		return cached.(*time.Location), nil
+	}
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		return nil, err
+	}
+	actual, _ := ianaLocationCache.LoadOrStore(name, loc)
+	return actual.(*time.Location), nil
+}
+
+func cachedFixedLocation(offsetMinutes int) (*time.Location, string) {
+	if cached, ok := fixedZoneCache.Load(offsetMinutes); ok {
+		entry := cached.(cachedFixedZone)
+		return entry.loc, entry.label
+	}
+	label := clockOffsetLabel(offsetMinutes)
+	entry := cachedFixedZone{
+		loc:   time.FixedZone(label, offsetMinutes*60),
+		label: label,
+	}
+	actual, _ := fixedZoneCache.LoadOrStore(offsetMinutes, entry)
+	res := actual.(cachedFixedZone)
+	return res.loc, res.label
+}
 
 const dprimeTimePolicy = "dprime-us-dst-v1"
 const dprimeTimeSource = "https://www.dooprimenews.com/service-updates/trading-schedule-update-us-daylight-saving-time-shift-and-all-souls-day"
@@ -77,8 +115,8 @@ func automaticTimeZone(server storage.Server, now time.Time) AutomaticTimeZone {
 
 func serverLocation(entry timeRuleEntry, at time.Time) (*time.Location, string, error) {
 	if entry.Kind == "observed_offset" && entry.PolicyID == "trade-events-v1" && entry.OffsetMinutes >= -720 && entry.OffsetMinutes <= 840 && entry.OffsetMinutes%15 == 0 {
-		label := clockOffsetLabel(entry.OffsetMinutes)
-		return time.FixedZone(label, entry.OffsetMinutes*60), label, nil
+		loc, label := cachedFixedLocation(entry.OffsetMinutes)
+		return loc, label, nil
 	}
 	if entry.Kind == "iana" && entry.Zone != "Local" {
 		zone, err := entry.loadLocation()
@@ -91,12 +129,12 @@ func serverLocation(entry timeRuleEntry, at time.Time) (*time.Location, string, 
 		if err != nil {
 			return nil, "", err
 		}
-		hours := 2
+		minutes := 120
 		if at.In(newYork).IsDST() {
-			hours = 3
+			minutes = 180
 		}
-		label := fmt.Sprintf("UTC+%d", hours)
-		return time.FixedZone(label, hours*3600), label, nil
+		loc, label := cachedFixedLocation(minutes)
+		return loc, label, nil
 	}
 	return nil, "", ErrServerTime
 }
@@ -105,7 +143,7 @@ func (entry timeRuleEntry) loadLocation() (*time.Location, error) {
 	if entry.location != nil {
 		return entry.location, nil
 	}
-	return time.LoadLocation(entry.Zone)
+	return loadCachedLocation(entry.Zone)
 }
 
 func ensureAutomaticTime(tx *gorm.DB, server *storage.Server, now time.Time) error {

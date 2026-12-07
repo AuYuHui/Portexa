@@ -21,7 +21,7 @@ import { CanvasRenderer } from "echarts/renderers";
 import { Activity } from "@lucide/vue";
 import { t, locale } from "../../i18n";
 import { money, percent } from "../../format";
-import { chartAmount, trendDate } from "../charts/trendFormat";
+import { chartAmount, findNearestPointByTime, trendDate } from "../charts/trendFormat";
 import type {
   PerformancePoint,
   PerformanceResult,
@@ -227,14 +227,7 @@ onMounted(() => {
     ]);
     if (!Array.isArray(value) || typeof value[0] !== "number") return;
     const stamp = value[0];
-    const point = props.result.points.reduce<PerformancePoint | undefined>(
-      (nearest, candidate) =>
-        !nearest ||
-        Math.abs(candidate.time_ms - stamp) < Math.abs(nearest.time_ms - stamp)
-          ? candidate
-          : nearest,
-      undefined,
-    );
+    const point = findNearestPointByTime(props.result.points, stamp);
     if (point) emit("select", point);
   });
   observer = new ResizeObserver(() => chart?.resize());

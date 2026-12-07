@@ -17,6 +17,7 @@ type TableCache struct {
 	mu            sync.RWMutex
 	symbolsData   []byte
 	symbolsDigest [16]byte
+	symbolsIndex  *protocol.SymbolIndex
 	groupsData    []byte
 	groupsDigest  [16]byte
 }
@@ -34,6 +35,7 @@ func (c *TableCache) Reset() {
 	c.mu.Lock()
 	c.symbolsData = nil
 	c.symbolsDigest = [16]byte{}
+	c.symbolsIndex = nil
 	c.groupsData = nil
 	c.groupsDigest = [16]byte{}
 	c.mu.Unlock()
@@ -102,9 +104,14 @@ func (c *TableCache) SetSymbols(data []byte) error {
 	}
 	cloned := bytes.Clone(data)
 	digest := md5.Sum(cloned)
+	index, err := protocol.BuildSymbolIndex(cloned)
+	if err != nil {
+		return err
+	}
 	c.mu.Lock()
 	c.symbolsData = cloned
 	c.symbolsDigest = digest
+	c.symbolsIndex = index
 	c.mu.Unlock()
 	return nil
 }
@@ -127,14 +134,14 @@ func (c *TableCache) SetGroups(data []byte) error {
 	return nil
 }
 
-// snapshot returns immutable internal slices and digests without copying.
-// Stored slices are never mutated after SetSymbols/SetGroups.
-func (c *TableCache) snapshot() (symbols []byte, symbolsDigest [16]byte, groups []byte, groupsDigest [16]byte) {
+// snapshot returns immutable internal slices, digests and prebuilt symbol index without copying.
+// Stored slices and indices are never mutated after SetSymbols/SetGroups.
+func (c *TableCache) snapshot() (symbols []byte, symbolsDigest [16]byte, symbolsIndex *protocol.SymbolIndex, groups []byte, groupsDigest [16]byte) {
 	if c == nil {
-		return nil, [16]byte{}, nil, [16]byte{}
+		return nil, [16]byte{}, nil, nil, [16]byte{}
 	}
 	c.mu.RLock()
-	symbols, symbolsDigest = c.symbolsData, c.symbolsDigest
+	symbols, symbolsDigest, symbolsIndex = c.symbolsData, c.symbolsDigest, c.symbolsIndex
 	groups, groupsDigest = c.groupsData, c.groupsDigest
 	c.mu.RUnlock()
 	return
@@ -147,5 +154,6 @@ func (c *TableCache) clearSymbols() {
 	c.mu.Lock()
 	c.symbolsData = nil
 	c.symbolsDigest = [16]byte{}
+	c.symbolsIndex = nil
 	c.mu.Unlock()
 }

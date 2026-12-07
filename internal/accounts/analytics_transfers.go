@@ -26,6 +26,121 @@ type transferEvidence struct {
 	key, ruleset string
 }
 
+type transferEndpointKey struct {
+	accountID string
+	ticket    int64
+	revision  int64
+}
+
+func batchTransferEndpoints(ctx context.Context, tx *gorm.DB, sources map[string]*analyticsSource, matches []storage.TransferMatch) (map[transferEndpointKey]*transferEvidence, error) {
+	result := make(map[transferEndpointKey]*transferEvidence, len(matches)*2)
+	if len(matches) == 0 {
+		return result, nil
+	}
+	byAccount := make(map[string]map[int64]map[int64]bool)
+	addReq := func(accountID string, ticket, revision int64) {
+		tickets := byAccount[accountID]
+		if tickets == nil {
+			tickets = map[int64]map[int64]bool{}
+			byAccount[accountID] = tickets
+		}
+		revs := tickets[ticket]
+		if revs == nil {
+			revs = map[int64]bool{}
+			tickets[ticket] = revs
+		}
+		revs[revision] = true
+	}
+	for _, match := range matches {
+		addReq(match.OutAccountID, match.OutTicket, match.OutRevision)
+		addReq(match.InAccountID, match.InTicket, match.InRevision)
+	}
+	type serverDayKey struct {
+		serverID string
+		day      int64
+	}
+	fallbackEntries := map[serverDayKey][]timeRuleEntry{}
+	const chunkSize = 500
+	for accountID, ticketRevs := range byAccount {
+		source := sources[accountID]
+		if source == nil || source.account.USDScale == nil || source.server.ActiveTimeRulesetID == nil {
+			continue
+		}
+		tickets := make([]int64, 0, len(ticketRevs))
+		for ticket := range ticketRevs {
+			tickets = append(tickets, ticket)
+		}
+		for start := 0; start < len(tickets); start += chunkSize {
+			batch := tickets[start:min(start+chunkSize, len(tickets))]
+			var orders []analyticsOrder
+			err := withClassification(currentHistory(tx.WithContext(ctx), accountID)).
+				Where("o.ticket IN ? AND o.command=6 AND o.unit_revision=?", batch, source.account.UnitRevision).
+				Select("o.*,c.category AS manual_category,c.based_trade_revision AS manual_based_revision,c.revision AS manual_revision").
+				Scan(&orders).Error
+			if err != nil {
+				return nil, err
+			}
+			for _, order := range orders {
+				revs := ticketRevs[order.Ticket]
+				if !revs[order.Revision] {
+					continue
+				}
+				var category, key string
+				if order.ManualCategory != nil && order.ManualBasedRevision != nil && *order.ManualBasedRevision == order.Revision {
+					category = *order.ManualCategory
+					key = fmt.Sprintf("manual:%d", *order.ManualRevision)
+				} else {
+					var version string
+					category, _, version = currentAutomaticFundResult(order.HistoryOrder)
+					if category == "" {
+						continue
+					}
+					key = "automatic:" + version
+				}
+				if category != "transfer_in" && category != "transfer_out" {
+					continue
+				}
+				stamp, ok := historyOrderUTC(order.HistoryOrder, source.entries)
+				if !ok {
+					wall := int64(order.EventTimeWall) * 1000
+					const margin = int64(14 * time.Hour / time.Millisecond)
+					dayKey := serverDayKey{serverID: source.server.ID, day: wall / (24 * 3600 * 1000)}
+					entries, cached := fallbackEntries[dayKey]
+					if !cached {
+						dayStart := dayKey.day * 24 * 3600 * 1000
+						var err error
+						entries, _, err = historicalTimeEntries(ctx, tx, source.server, max(0, dayStart-margin), dayStart+24*3600*1000+margin)
+						if err != nil {
+							return nil, err
+						}
+						fallbackEntries[dayKey] = entries
+					}
+					stamp, ok = historyOrderUTC(order.HistoryOrder, entries)
+				}
+				if !ok {
+					continue
+				}
+				evKey := transferEndpointKey{accountID: accountID, ticket: order.Ticket, revision: order.Revision}
+				result[evKey] = &transferEvidence{
+					event: analytics.Event{
+						TimeMS:         stamp,
+						AccountID:      accountID,
+						Ticket:         order.Ticket,
+						Revision:       order.Revision,
+						Kind:           category,
+						Amount:         order.NetProfit.Mul(*source.account.USDScale),
+						Classification: key,
+						SourceRunID:    order.SourceRunID,
+					},
+					key:     key,
+					ruleset: *source.server.ActiveTimeRulesetID,
+				}
+			}
+		}
+	}
+	return result, nil
+}
+
 func (s *Service) transferEndpoint(ctx context.Context, tx *gorm.DB, id string, ticket int64, revision int64) (*transferEvidence, error) {
 	tx = tx.WithContext(ctx)
 	var account storage.Account

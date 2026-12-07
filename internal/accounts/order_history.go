@@ -76,13 +76,20 @@ func (s *Service) OrderHistory(ctx context.Context, id string, f OrderHistoryFil
 		}
 		page.AsOfMS = asOf
 		page.Complete = complete && account.UnitVerifiedAtMS != nil
-		query := closedOrderQuery(tx, account, server.Protocol, f)
+		query, err := closedOrderQuery(tx, account, server.Protocol, f)
+		if err != nil {
+			return err
+		}
 		if period.dated() {
 			bounds, err := period.wallBounds(&clock)
 			if err != nil {
 				return err
 			}
-			query = query.Where("o.event_time_wall>=? AND o.event_time_wall<?", bounds[0]/1000, (bounds[1]+999)/1000)
+			if f.Ticket != 0 {
+				query = query.Where("+o.event_time_wall>=? AND +o.event_time_wall<?", bounds[0]/1000, (bounds[1]+999)/1000)
+			} else {
+				query = query.Where("o.event_time_wall>=? AND o.event_time_wall<?", bounds[0]/1000, (bounds[1]+999)/1000)
+			}
 		}
 		keys, err := matchingClosedOrders(query, &clock, period, f.Result, &page)
 		if err != nil {
@@ -128,7 +135,7 @@ func (s *Service) OrderHistory(ctx context.Context, id string, f OrderHistoryFil
 	return page, err
 }
 
-func closedOrderQuery(tx *gorm.DB, account storage.Account, protocol string, f OrderHistoryFilter) *gorm.DB {
+func closedOrderQuery(tx *gorm.DB, account storage.Account, protocol string, f OrderHistoryFilter) (*gorm.DB, error) {
 	query := currentHistory(tx, account.ID).Where("o.unit_revision=? AND o.native_currency=? AND o.command IN (0,1) AND o.close_time_wall>0", account.UnitRevision, *account.Currency)
 	if protocol == "mt5" {
 		query = query.Where("o.mt5_deal_type IN (?,?) AND o.mt5_entry IN (?,?,?)", mt5.DealBuy, mt5.DealSell, mt5.EntryOut, mt5.EntryInOut, mt5.EntryOutBy)
@@ -139,7 +146,15 @@ func closedOrderQuery(tx *gorm.DB, account storage.Account, protocol string, f O
 		query = query.Where("o.symbol=? COLLATE NOCASE", strings.TrimSpace(f.Symbol))
 	}
 	if f.Ticket != 0 {
-		query = query.Where("(o.ticket=? OR o.mt5_order_ticket=?)", f.Ticket, f.Ticket)
+		if protocol == "mt5" {
+			tickets, err := mt5MatchingTickets(tx, account.ID, f.Ticket)
+			if err != nil {
+				return nil, err
+			}
+			query = query.Where("h.ticket IN ? AND o.ticket IN ? AND (o.ticket=? OR o.mt5_order_ticket=?)", tickets, tickets, f.Ticket, f.Ticket)
+		} else {
+			query = query.Where("h.ticket=? AND o.ticket=?", f.Ticket, f.Ticket)
+		}
 	}
 	switch f.Side {
 	case "buy":
@@ -147,7 +162,26 @@ func closedOrderQuery(tx *gorm.DB, account storage.Account, protocol string, f O
 	case "sell":
 		query = query.Where("o.command=1")
 	}
-	return query
+	return query, nil
+}
+
+func mt5MatchingTickets(tx *gorm.DB, accountID string, ticket int64) ([]int64, error) {
+	var matched []int64
+	if err := tx.Table("history_order_revisions").
+		Where("account_id=? AND mt5_order_ticket=? AND mt5_order_ticket IS NOT NULL", accountID, ticket).
+		Pluck("ticket", &matched).Error; err != nil {
+		return nil, err
+	}
+	tickets := make([]int64, 0, 1+len(matched))
+	seen := map[int64]bool{ticket: true}
+	tickets = append(tickets, ticket)
+	for _, item := range matched {
+		if !seen[item] {
+			seen[item] = true
+			tickets = append(tickets, item)
+		}
+	}
+	return tickets, nil
 }
 
 type closedOrderKey struct {

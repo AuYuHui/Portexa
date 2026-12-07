@@ -11,7 +11,7 @@ import { CanvasRenderer } from "echarts/renderers";
 import { t, locale } from "../../i18n";
 import { money } from "../../format";
 import type { TrendEvent, TrendMetric, TrendPoint } from "../../types/trends";
-import { chartAmount, eventName, pointQuality, trendDate } from "./trendFormat";
+import { chartAmount, eventName, findNearestPointByTime, pointQuality, trendDate } from "./trendFormat";
 
 use([LineChart, GridComponent, TooltipComponent, DataZoomComponent, ToolboxComponent, MarkLineComponent, CanvasRenderer]);
 type Option = ComposeOption<LineSeriesOption | GridComponentOption | TooltipComponentOption | DataZoomComponentOption | ToolboxComponentOption>;
@@ -38,20 +38,27 @@ function draw() {
   if (!chart) return;
   const metrics: ("equity" | "balance")[] = props.metric === "both" ? ["equity", "balance"] : [props.metric];
   const series: LineSeriesOption[] = metrics.map((metric, seriesIndex) => {
-    const data: { value: [number, number | null]; pointIndex: number; symbolSize: number }[] = [];
+    const data: { value: [number, number | null]; pointIndex: number; symbol?: string; symbolSize?: number }[] = [];
     let previous: TrendPoint | undefined;
+    let hasIsolated = false;
     props.points.forEach((point, index) => {
       if (previous && previous.segment !== point.segment) {
-        data.push({ value: [point.time_ms, null], pointIndex: index, symbolSize: 0 });
+        data.push({ value: [point.time_ms, null], pointIndex: index });
       }
       const next = props.points[index + 1];
       const isolated = (!previous || previous.segment !== point.segment) && (!next || next.segment !== point.segment);
-      data.push({ value: [point.time_ms, chartAmount(point[metric])], pointIndex: index, symbolSize: isolated ? 5 : 0 });
+      if (isolated) {
+        hasIsolated = true;
+        data.push({ value: [point.time_ms, chartAmount(point[metric])], pointIndex: index, symbol: "circle", symbolSize: 5 });
+      } else {
+        data.push({ value: [point.time_ms, chartAmount(point[metric])], pointIndex: index });
+      }
       previous = point;
     });
     return {
       id: metric, type: "line", name: metric === "equity" ? t("account.equity") : t("account.balance"),
-      data, connectNulls: false, smooth: false, showSymbol: true, showAllSymbol: true,
+      data, connectNulls: false, smooth: false,
+      ...(hasIsolated ? { showSymbol: true, symbol: "none" } : { showSymbol: false }),
       lineStyle: { width: metric === "equity" ? 2.4 : 1.6, type: metric === "balance" ? "dashed" : "solid" },
       itemStyle: { color: metric === "equity" ? "#059669" : "#64748b" },
       emphasis: { scale: true }, animation: false,
@@ -118,8 +125,7 @@ onMounted(() => {
     const value: unknown = chart.convertFromPixel({ gridIndex: 0 }, position);
     if (!Array.isArray(value) || typeof value[0] !== "number") return;
     const stamp = value[0];
-    const point = props.points.reduce<TrendPoint | undefined>((nearest, candidate) =>
-      !nearest || Math.abs(candidate.time_ms - stamp) < Math.abs(nearest.time_ms - stamp) ? candidate : nearest, undefined);
+    const point = findNearestPointByTime(props.points, stamp);
     if (point) emit("select", point);
   });
   chart.on("datazoom", (event: unknown) => {

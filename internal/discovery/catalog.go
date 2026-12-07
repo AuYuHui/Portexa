@@ -1,6 +1,7 @@
 package discovery
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -227,8 +228,14 @@ func copyList(list []Candidate) []Candidate {
 	return out
 }
 
+const (
+	maxDNSLookups    = 16
+	maxDNSWorkers    = 16
+	dnsLookupTimeout = 1500 * time.Millisecond
+)
+
 func (c *Catalog) parse(ctx context.Context, body []byte, now time.Time) ([]Candidate, error) {
-	start := strings.IndexByte(string(body), '{')
+	start := bytes.IndexByte(body, '{')
 	// The native directory returns a prelude before JSON (44 bytes observed).
 	// Keep it bounded without rejecting legitimate framed directory responses.
 	if start < 0 || start > 1024 {
@@ -249,9 +256,8 @@ func (c *Catalog) parse(ctx context.Context, body []byte, now time.Time) ([]Cand
 	}
 	digest := sha256.Sum256(body)
 	result := make([]Candidate, 0)
-	resolved := map[string][]Access{}
+	rawAccess := make([][]string, 0)
 	seen := map[string]bool{}
-	lookups := 0
 	for _, company := range *document.Result {
 		if !validText(company.Company, 128) {
 			continue
@@ -266,71 +272,176 @@ func (c *Catalog) parse(ctx context.Context, body []byte, now time.Time) ([]Cand
 				return nil, ErrUnavailable
 			}
 			candidate := Candidate{ID: hex.EncodeToString(id[:]), BrokerName: company.Company, ServerName: server.Name, Demo: string(server.Demo) == "1" || string(server.Demo) == "true", Endpoints: make([]Access, 0), SourceName: SourceName, SourceURL: SourceURL, FetchedAtMS: now.UnixMilli(), ExpiresAtMS: now.Add(15 * time.Minute).UnixMilli(), EvidenceSHA256: digest[:], EvidenceBody: body}
-			for _, address := range server.Access {
-				access, ok := resolved[address]
-				if !ok {
-					access = c.addresses(ctx, address, &lookups)
-					resolved[address] = access
-				}
-				for _, endpoint := range access {
-					duplicate := false
-					for _, known := range candidate.Endpoints {
-						if known == endpoint {
-							duplicate = true
-							break
-						}
-					}
-					if !duplicate && len(candidate.Endpoints) < 24 {
-						candidate.Endpoints = append(candidate.Endpoints, endpoint)
-					}
-				}
-			}
 			result = append(result, candidate)
+			rawAccess = append(rawAccess, server.Access)
 			if len(result) >= 200 {
-				return result, nil
+				break
 			}
 		}
+		if len(result) >= 200 {
+			break
+		}
 	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
+	if err := c.populateEndpoints(ctx, result, rawAccess); err != nil {
+		return nil, err
 	}
 	return result, nil
 }
 
-func (c *Catalog) addresses(ctx context.Context, address string, lookups *int) []Access {
+type parsedAddress struct {
+	host    string
+	port    int
+	isIP    bool
+	literal Access
+	valid   bool
+}
+
+func (c *Catalog) populateEndpoints(ctx context.Context, candidates []Candidate, rawAccess [][]string) error {
 	if c.allow == nil {
-		return nil
+		return ctx.Err()
 	}
+
+	parsed := make(map[string]parsedAddress)
+	hostIndex := make(map[string]int)
+	dnsHosts := make([]string, 0, maxDNSLookups)
+
+	for _, list := range rawAccess {
+		for _, address := range list {
+			if _, ok := parsed[address]; ok {
+				continue
+			}
+			entry := c.classifyAddress(address)
+			parsed[address] = entry
+			if entry.valid && !entry.isIP {
+				if _, exists := hostIndex[entry.host]; !exists && len(dnsHosts) < maxDNSLookups {
+					hostIndex[entry.host] = len(dnsHosts)
+					dnsHosts = append(dnsHosts, entry.host)
+				}
+			}
+		}
+	}
+
+	hostIPs := c.resolveHostsConcurrent(ctx, dnsHosts)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	allowedByHost := make(map[string][]string, len(dnsHosts))
+	for idx, host := range dnsHosts {
+		ips := hostIPs[idx]
+		if len(ips) == 0 {
+			continue
+		}
+		allowed := make([]string, 0, min(len(ips), 8))
+		for _, ip := range ips {
+			addr := ip.Unmap().String()
+			if c.allow(addr) && len(allowed) < 8 {
+				allowed = append(allowed, addr)
+			}
+		}
+		if len(allowed) > 0 {
+			allowedByHost[host] = allowed
+		}
+	}
+
+	for i, list := range rawAccess {
+		endpoints := candidates[i].Endpoints
+		for _, address := range list {
+			entry := parsed[address]
+			if !entry.valid {
+				continue
+			}
+			if entry.isIP {
+				endpoints = appendUniqueEndpoint(endpoints, entry.literal)
+				continue
+			}
+			for _, ip := range allowedByHost[entry.host] {
+				endpoints = appendUniqueEndpoint(endpoints, Access{IPAddress: ip, Port: entry.port})
+			}
+		}
+		candidates[i].Endpoints = endpoints
+	}
+	return nil
+}
+
+func (c *Catalog) classifyAddress(address string) parsedAddress {
 	host, portText, err := net.SplitHostPort(address)
 	if err != nil {
-		return nil
-	} // Never guess a missing port.
+		return parsedAddress{} // Never guess a missing port.
+	}
 	port, err := strconv.Atoi(portText)
 	if err != nil || port < 1 || port > 65535 {
-		return nil
+		return parsedAddress{}
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
-		if c.allow(ip.String()) {
-			return []Access{{IPAddress: ip.String(), Port: port}}
+		ipStr := ip.String()
+		if c.allow(ipStr) {
+			return parsedAddress{isIP: true, literal: Access{IPAddress: ipStr, Port: port}, valid: true}
 		}
+		return parsedAddress{}
+	}
+	if !validText(host, 253) || strings.ContainsAny(host, "/@:% ") || !strings.Contains(host, ".") {
+		return parsedAddress{}
+	}
+	return parsedAddress{host: host, port: port, valid: true}
+}
+
+func (c *Catalog) resolveHostsConcurrent(ctx context.Context, hosts []string) [][]netip.Addr {
+	if len(hosts) == 0 {
 		return nil
 	}
-	if *lookups >= 16 || !validText(host, 253) || strings.ContainsAny(host, "/@:% ") || !strings.Contains(host, ".") {
-		return nil
+	results := make([][]netip.Addr, len(hosts))
+	if len(hosts) == 1 {
+		if ctx.Err() == nil {
+			dnsCtx, cancel := context.WithTimeout(ctx, dnsLookupTimeout)
+			ips, err := c.resolve(dnsCtx, hosts[0])
+			cancel()
+			if err == nil {
+				results[0] = ips
+			}
+		}
+		return results
 	}
-	*lookups++
-	dnsCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
-	defer cancel()
-	addresses, err := c.resolve(dnsCtx, host)
-	if err != nil {
-		return nil
+
+	sem := make(chan struct{}, min(len(hosts), maxDNSWorkers))
+	var wg sync.WaitGroup
+loop:
+	for idx, host := range hosts {
+		select {
+		case <-ctx.Done():
+			break loop
+		case sem <- struct{}{}:
+		}
+		if ctx.Err() != nil {
+			<-sem
+			break
+		}
+		wg.Add(1)
+		go func(i int, h string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if ctx.Err() != nil {
+				return
+			}
+			dnsCtx, cancel := context.WithTimeout(ctx, dnsLookupTimeout)
+			defer cancel()
+			if ips, err := c.resolve(dnsCtx, h); err == nil {
+				results[i] = ips
+			}
+		}(idx, host)
 	}
-	result := make([]Access, 0)
-	for _, ip := range addresses {
-		ip = ip.Unmap()
-		if c.allow(ip.String()) && len(result) < 8 {
-			result = append(result, Access{IPAddress: ip.String(), Port: port})
+	wg.Wait()
+	return results
+}
+
+func appendUniqueEndpoint(endpoints []Access, endpoint Access) []Access {
+	if len(endpoints) >= 24 {
+		return endpoints
+	}
+	for _, known := range endpoints {
+		if known == endpoint {
+			return endpoints
 		}
 	}
-	return result
+	return append(endpoints, endpoint)
 }

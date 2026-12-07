@@ -51,9 +51,8 @@ func (c *Catalog) parseMT5(ctx context.Context, body []byte, now time.Time) ([]C
 	digest := sha256.Sum256(body)
 	seen := make(map[string]bool)
 	candidates := make([]Candidate, 0)
+	rawAccess := make([][]string, 0)
 	names := make([]ServerName, 0)
-	resolved := map[string][]Access{}
-	lookups := 0
 
 	for _, company := range companies {
 		broker := strings.TrimSpace(company.CompanyName)
@@ -88,26 +87,8 @@ func (c *Catalog) parseMT5(ctx context.Context, body []byte, now time.Time) ([]C
 				EvidenceBody:   body,
 			}
 
-			for _, address := range server.Access {
-				access, ok := resolved[address]
-				if !ok {
-					access = c.addresses(ctx, address, &lookups)
-					resolved[address] = access
-				}
-				for _, endpoint := range access {
-					duplicate := false
-					for _, known := range candidate.Endpoints {
-						if known == endpoint {
-							duplicate = true
-							break
-						}
-					}
-					if !duplicate && len(candidate.Endpoints) < 24 {
-						candidate.Endpoints = append(candidate.Endpoints, endpoint)
-					}
-				}
-			}
 			candidates = append(candidates, candidate)
+			rawAccess = append(rawAccess, server.Access)
 			if len(candidates) >= 200 {
 				break
 			}
@@ -115,6 +96,9 @@ func (c *Catalog) parseMT5(ctx context.Context, body []byte, now time.Time) ([]C
 		if len(candidates) >= 200 {
 			break
 		}
+	}
+	if err := c.populateEndpoints(ctx, candidates, rawAccess); err != nil {
+		return nil, nil, err
 	}
 	return candidates, names, nil
 }

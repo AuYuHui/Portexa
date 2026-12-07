@@ -266,7 +266,7 @@ func (s *Service) FailHistory(ctx context.Context, job HistoryJob, failure Failu
 		if finished.RowsAffected == 0 {
 			return nil
 		}
-		if err := storage.DiscardUnpublishedHistory(tx); err != nil {
+		if err := storage.DiscardUnpublishedHistoryRun(tx, job.Run.ID); err != nil {
 			return err
 		}
 		now := s.Now()

@@ -90,15 +90,16 @@ func Fetch(ctx context.Context, config Config, options Options) (Result, error) 
 	if options.History != nil {
 		start, end = options.History.Start, options.History.End
 	}
-	cachedSymbols, symbolsDigest, cachedGroups, groupsDigest := options.TableCache.snapshot()
+	cachedSymbols, symbolsDigest, cachedSymbolsIndex, cachedGroups, groupsDigest := options.TableCache.snapshot()
 	sessionOpts := protocol.SessionOptions{
-		HistoryStart:  start,
-		HistoryEnd:    end,
-		HistoryWindow: options.HistoryWindowSeconds,
-		SymbolsDigest: symbolsDigest,
-		CachedSymbols: cachedSymbols,
-		GroupsDigest:  groupsDigest,
-		CachedGroups:  cachedGroups,
+		HistoryStart:       start,
+		HistoryEnd:         end,
+		HistoryWindow:      options.HistoryWindowSeconds,
+		SymbolsDigest:      symbolsDigest,
+		CachedSymbols:      cachedSymbols,
+		CachedSymbolsIndex: cachedSymbolsIndex,
+		GroupsDigest:       groupsDigest,
+		CachedGroups:       cachedGroups,
 	}
 	if options.OnPhase != nil {
 		sessionOpts.OnPhase = func(timing protocol.PhaseTiming) {

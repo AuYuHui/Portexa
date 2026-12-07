@@ -100,16 +100,29 @@ export function price(
 ): string {
   return formatDecimal(value, digits, false);
 }
+const dateFormatters: (Intl.DateTimeFormat | undefined)[] = [
+  undefined,
+  undefined,
+  undefined,
+  undefined,
+];
 export function date(value: number | null | undefined, seconds = true): string {
   if (!value) return "—";
-  return new Intl.DateTimeFormat(locale.value === "en" ? "en-US" : "zh-CN", {
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    ...(seconds ? { second: "2-digit" } : {}),
-    hour12: false,
-  }).format(value);
+  const isEn = locale.value === "en";
+  const idx = (isEn ? 2 : 0) | (seconds ? 1 : 0);
+  let formatter = dateFormatters[idx];
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(isEn ? "en-US" : "zh-CN", {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      ...(seconds ? { second: "2-digit" } : {}),
+      hour12: false,
+    });
+    dateFormatters[idx] = formatter;
+  }
+  return formatter.format(value);
 }
 export function wallTime(seconds: number, milliseconds = 0): string {
   return seconds

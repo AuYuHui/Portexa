@@ -46,6 +46,7 @@ const sort = ref("ticket");
 const streamEnabled = ref(false);
 const {
   data: liveData,
+  items: liveItems,
   connectionState: liveState,
   transport: liveTransport,
   reconnect: reconnectLive,
@@ -151,15 +152,20 @@ const current = computed<Snapshot | null>(() => {
     margin_level: nextMarginLevel,
   };
 });
+const sortedLiveItems = computed(() => {
+  const list = liveItems.value;
+  if (list.length <= 1) return list;
+  return [...list].sort((a, b) =>
+    sort.value === "open_time_wall"
+      ? a.open_time_wall - b.open_time_wall || a.ticket - b.ticket
+      : a.ticket - b.ticket,
+  );
+});
 const openPositions = computed(() => {
   const live = activeLive.value;
   const baseObserved = data.value?.account.snapshot?.observed_to_ms ?? 0;
   if (live && live.observed_to_ms !== null && live.observed_to_ms >= baseObserved) {
-    return [...live.items].sort((a, b) =>
-      sort.value === "open_time_wall"
-        ? a.open_time_wall - b.open_time_wall || a.ticket - b.ticket
-        : a.ticket - b.ticket,
-    );
+    return sortedLiveItems.value;
   }
   return data.value?.positions.filter((p) => p.command <= 1) || [];
 });
@@ -215,7 +221,7 @@ async function deleteAccount() {
     if (id.value === accountID) await router.replace("/");
     queryClient.removeQueries({
       predicate: (query) => query.queryKey[1] === accountID &&
-        ["account", "snapshots", "funds", "deals", "equity-history", "live-positions", "order-history"].includes(String(query.queryKey[0])),
+        ["account", "snapshots", "funds", "deals", "equity-history", "live-positions", "order-history", "strategy"].includes(String(query.queryKey[0])),
     });
     await Promise.all([
       refreshAccounts(),

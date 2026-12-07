@@ -13,6 +13,8 @@ func stripMT5Schema(t *testing.T, db *sql.DB) {
 	stripCollectionEndpointSchema(t, db)
 	for _, statement := range []string{
 		"DROP INDEX history_mt5_deal_page",
+		"DROP INDEX IF EXISTS history_mt5_order_ticket",
+		"DROP INDEX IF EXISTS history_order_recent_trades",
 		"ALTER TABLE history_order_revisions DROP COLUMN mt5_deal_type",
 		"ALTER TABLE history_order_revisions DROP COLUMN mt5_entry",
 		"ALTER TABLE history_order_revisions DROP COLUMN mt5_order_ticket",

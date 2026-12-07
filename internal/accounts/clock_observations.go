@@ -97,15 +97,16 @@ func refreshClockCalibration(tx *gorm.DB, server *storage.Server, now time.Time)
 	}
 	state := storage.ClockCalibration{ServerID: server.ID, Status: "learning"}
 	tickets, windows := map[int32]bool{}, map[string]bool{}
+	officialRule, hasOfficial := officialClockRule(*server)
 	for _, observation := range observations {
-		expires := clockEvidenceExpiry(*server, observation)
+		expires := clockEvidenceExpiryWithRule(officialRule, hasOfficial, observation)
 		if expires <= now.UnixMilli() {
 			continue
 		}
 		// Published DST policy expires earlier observations when its offset
 		// changes. A measured current offset is not an annual DST rule.
-		if !sameOfficialClockPeriod(*server, time.UnixMilli(observation.WindowFromMS), time.UnixMilli(observation.WindowToMS)) ||
-			!sameOfficialClockPeriod(*server, time.UnixMilli(observation.WindowToMS), now) {
+		if !sameOfficialClockRulePeriod(officialRule, hasOfficial, time.UnixMilli(observation.WindowFromMS), time.UnixMilli(observation.WindowToMS)) ||
+			!sameOfficialClockRulePeriod(officialRule, hasOfficial, time.UnixMilli(observation.WindowToMS), now) {
 			continue
 		}
 		if state.OffsetMinutes == nil {
@@ -148,10 +149,26 @@ func refreshClockCalibration(tx *gorm.DB, server *storage.Server, now time.Time)
 	return ensureAutomaticTime(tx, server, now)
 }
 
-func sameOfficialClockPeriod(server storage.Server, observed, now time.Time) bool {
-	entry, available := automaticTimeRule(server, now)
+func officialClockRule(server storage.Server) (timeRuleEntry, bool) {
+	entry, available := automaticTimeRule(server, time.Time{})
+	if available && (entry.Kind == "iana" || entry.Kind == "broker_us_dst") && entry.Zone != "Local" {
+		if loc, err := loadCachedLocation(entry.Zone); err == nil {
+			entry.location = loc
+		}
+	}
+	return entry, available
+}
+
+func sameOfficialClockRulePeriod(entry timeRuleEntry, available bool, observed, now time.Time) bool {
 	if !available {
 		return true
+	}
+	if entry.Kind == "broker_us_dst" && entry.Zone == "America/New_York" {
+		newYork, err := entry.loadLocation()
+		if err != nil {
+			return false
+		}
+		return observed.In(newYork).IsDST() == now.In(newYork).IsDST()
 	}
 	before, _, err := serverLocation(entry, observed)
 	if err != nil {
@@ -164,6 +181,11 @@ func sameOfficialClockPeriod(server storage.Server, observed, now time.Time) boo
 	_, a := observed.In(before).Zone()
 	_, b := now.In(after).Zone()
 	return a == b
+}
+
+func sameOfficialClockPeriod(server storage.Server, observed, now time.Time) bool {
+	entry, available := officialClockRule(server)
+	return sameOfficialClockRulePeriod(entry, available, observed, now)
 }
 
 // RefreshServerTimes ages measurements outside eligible weekend rest windows.

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/shopspring/decimal"
+	"gorm.io/gorm"
 	"portexa/internal/analytics"
 	"portexa/internal/storage"
 )
@@ -31,7 +32,7 @@ func analyticsMember(a storage.Account, at int64) bool {
 	return a.IncludedAtMS != nil && at >= *a.IncludedAtMS && (a.RemovedAtMS == nil || at < *a.RemovedAtMS)
 }
 
-func (s *Service) addAnalyticsPortfolio(ctx context.Context, p *analyticsPortfolio, source *analyticsSource) error {
+func (s *Service) addAnalyticsPortfolio(ctx context.Context, tx *gorm.DB, p *analyticsPortfolio, source *analyticsSource) error {
 	a, input := source.account, &p.input
 	input.Fingerprint += source.account.ID + ":" + source.input.Fingerprint + "|"
 	input.RawSamples += source.input.RawSamples
@@ -101,7 +102,7 @@ func (s *Service) addAnalyticsPortfolio(ctx context.Context, p *analyticsPortfol
 	}
 	if a.IncludedAtMS != nil && *a.IncludedAtMS > input.FromMS && *a.IncludedAtMS < input.ToMS {
 		var first storage.Snapshot
-		found := s.Store.Read.WithContext(ctx).Where("account_id=? AND observed_to_ms=?", a.ID, *a.IncludedAtMS).Order("id").Limit(1).Find(&first)
+		found := tx.WithContext(ctx).Where("account_id=? AND observed_to_ms=?", a.ID, *a.IncludedAtMS).Order("id").Limit(1).Find(&first)
 		if found.Error != nil {
 			return found.Error
 		}
@@ -120,24 +121,31 @@ func (s *Service) addAnalyticsPortfolio(ctx context.Context, p *analyticsPortfol
 	return nil
 }
 
-func (s *Service) finishAnalyticsPortfolio(ctx context.Context, p *analyticsPortfolio, sources []*analyticsSource, view *AnalyticsReport) error {
+func (s *Service) finishAnalyticsPortfolio(ctx context.Context, tx *gorm.DB, p *analyticsPortfolio, sources []*analyticsSource, view *AnalyticsReport) error {
 	input := &p.input
-	byID := map[string]storage.Account{}
+	sourceByID := make(map[string]*analyticsSource, len(sources))
 	for _, source := range sources {
-		byID[source.account.ID] = source.account
+		sourceByID[source.account.ID] = source
 	}
 	// A transfer initiated before the selected range may still be in transit.
 	// Do not erase it merely because the outgoing event predates the chart.
-	seen := map[string]bool{}
+	seen := make(map[string]bool, len(input.Events))
 	for _, event := range input.Events {
-		seen[transferKey(event)] = true
+		if event.Kind == "transfer_in" || event.Kind == "transfer_out" {
+			seen[transferKey(event)] = true
+		}
 	}
+	type priorDayKey struct {
+		serverID string
+		day      int64
+	}
+	priorEntries := map[priorDayKey][]timeRuleEntry{}
 	for _, source := range sources {
 		if source.account.USDScale == nil || source.account.IncludedAtMS == nil {
 			continue
 		}
 		var prior []analyticsOrder
-		query := withClassification(currentHistory(s.Store.Read.WithContext(ctx), source.account.ID)).
+		query := withClassification(currentHistory(tx.WithContext(ctx), source.account.ID)).
 			Where("o.command=6 AND o.event_time_wall<?", input.FromMS/1000+24*3600).
 			Where(`(CASE WHEN c.based_trade_revision=o.revision THEN c.category ELSE o.automatic_category END)='transfer_out'
 				OR (c.based_trade_revision IS NOT o.revision AND o.automatic_rule_version<>?)`, FundingRuleVersion).
@@ -156,10 +164,18 @@ func (s *Service) finishAnalyticsPortfolio(ctx context.Context, p *analyticsPort
 			}
 			stamp, ok := historyOrderUTC(order.HistoryOrder, source.entries)
 			if !ok {
-				wall, margin := int64(order.EventTimeWall)*1000, int64(14*time.Hour/time.Millisecond)
-				entries, _, err := historicalTimeEntries(ctx, s.Store.Read, source.server, max(0, wall-margin), wall+margin)
-				if err != nil {
-					return err
+				wall := int64(order.EventTimeWall) * 1000
+				const margin = int64(14 * time.Hour / time.Millisecond)
+				dayKey := priorDayKey{serverID: source.server.ID, day: wall / (24 * 3600 * 1000)}
+				entries, cached := priorEntries[dayKey]
+				if !cached {
+					dayStart := dayKey.day * 24 * 3600 * 1000
+					var err error
+					entries, _, err = historicalTimeEntries(ctx, tx, source.server, max(0, dayStart-margin), dayStart+24*3600*1000+margin)
+					if err != nil {
+						return err
+					}
+					priorEntries[dayKey] = entries
 				}
 				stamp, ok = historyOrderUTC(order.HistoryOrder, entries)
 			}
@@ -172,38 +188,51 @@ func (s *Service) finishAnalyticsPortfolio(ctx context.Context, p *analyticsPort
 			}
 			event := analytics.Event{TimeMS: stamp, AccountID: source.account.ID, Ticket: order.Ticket, Revision: order.Revision, Kind: kind,
 				Amount: order.NetProfit.Mul(*source.account.USDScale), Classification: key, SourceRunID: order.SourceRunID}
-			if !seen[transferKey(event)] {
+			tKey := transferKey(event)
+			if !seen[tKey] {
 				input.Events = append(input.Events, event)
-				seen[transferKey(event)] = true
+				seen[tKey] = true
 			}
-			input.Fingerprint += fmt.Sprintf("prior-transfer:%s:%s|", transferKey(event), key)
+			input.Fingerprint += fmt.Sprintf("prior-transfer:%s:%s|", tKey, key)
 		}
 	}
 	var matches []storage.TransferMatch
-	if err := s.Store.Read.WithContext(ctx).Where("out_ms<?", input.ToMS).Order("id").Limit(10_001).Find(&matches).Error; err != nil {
+	if err := tx.WithContext(ctx).Where("out_ms<?", input.ToMS).Order("id").Limit(10_001).Find(&matches).Error; err != nil {
 		return err
 	}
 	if len(matches) > 10_000 {
 		return &InputError{"历史转账配对过多，请先查看单账户分析"}
 	}
-	matched := map[string]bool{}
-	transit := make([]decimal.Decimal, len(input.Samples)+1)
+	candidates := make([]storage.TransferMatch, 0, len(matches))
 	for _, match := range matches {
-		out, err := s.transferEndpoint(ctx, s.Store.Read, match.OutAccountID, match.OutTicket, match.OutRevision)
-		if err != nil {
-			return err
-		}
-		in, err := s.transferEndpoint(ctx, s.Store.Read, match.InAccountID, match.InTicket, match.InRevision)
-		if err != nil {
-			return err
-		}
-		if out == nil || in == nil || out.key != match.OutClassification || in.key != match.InClassification ||
-			out.ruleset != match.OutRuleset || in.ruleset != match.InRuleset || out.event.TimeMS != match.OutMS || in.event.TimeMS != match.InMS {
+		outSource, outOK := sourceByID[match.OutAccountID]
+		inSource, inOK := sourceByID[match.InAccountID]
+		if !outOK || !inOK || !analyticsMember(outSource.account, match.OutMS) || !analyticsMember(inSource.account, match.InMS) {
 			continue
 		}
-		outAccount, outOK := byID[match.OutAccountID]
-		inAccount, inOK := byID[match.InAccountID]
-		if !outOK || !inOK || !analyticsMember(outAccount, match.OutMS) || !analyticsMember(inAccount, match.InMS) {
+		if outSource.account.USDScale == nil || inSource.account.USDScale == nil ||
+			outSource.server.ActiveTimeRulesetID == nil || inSource.server.ActiveTimeRulesetID == nil ||
+			*outSource.server.ActiveTimeRulesetID != match.OutRuleset || *inSource.server.ActiveTimeRulesetID != match.InRuleset {
+			continue
+		}
+		outKey := fmt.Sprintf("%s:%d:%d", match.OutAccountID, match.OutTicket, match.OutRevision)
+		inKey := fmt.Sprintf("%s:%d:%d", match.InAccountID, match.InTicket, match.InRevision)
+		if match.InMS <= input.FromMS && !seen[outKey] && !seen[inKey] {
+			continue
+		}
+		candidates = append(candidates, match)
+	}
+	endpoints, err := batchTransferEndpoints(ctx, tx, sourceByID, candidates)
+	if err != nil {
+		return err
+	}
+	matched := map[string]bool{}
+	transit := make([]decimal.Decimal, len(input.Samples)+1)
+	for _, match := range candidates {
+		out := endpoints[transferEndpointKey{accountID: match.OutAccountID, ticket: match.OutTicket, revision: match.OutRevision}]
+		in := endpoints[transferEndpointKey{accountID: match.InAccountID, ticket: match.InTicket, revision: match.InRevision}]
+		if out == nil || in == nil || out.key != match.OutClassification || in.key != match.InClassification ||
+			out.ruleset != match.OutRuleset || in.ruleset != match.InRuleset || out.event.TimeMS != match.OutMS || in.event.TimeMS != match.InMS {
 			continue
 		}
 		matched[transferKey(out.event)], matched[transferKey(in.event)] = true, true

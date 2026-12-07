@@ -122,3 +122,12 @@ func DiscardUnpublishedHistory(tx *gorm.DB) error {
 		AND NOT EXISTS (SELECT 1 FROM history_order_heads h
 			WHERE h.account_id=o.account_id AND h.ticket=o.ticket AND h.revision=o.revision)`).Error
 }
+
+// DiscardUnpublishedHistoryRun removes unpublished staging rows for one failed
+// or canceled run using the source_run_id index without scanning history_runs.
+func DiscardUnpublishedHistoryRun(tx *gorm.DB, runID string) error {
+	return tx.Exec(`DELETE FROM history_order_revisions AS o
+		WHERE o.source_run_id=?
+		AND NOT EXISTS (SELECT 1 FROM history_order_heads h
+			WHERE h.account_id=o.account_id AND h.ticket=o.ticket AND h.revision=o.revision)`, runID).Error
+}

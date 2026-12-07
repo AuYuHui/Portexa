@@ -10,6 +10,12 @@ import (
 	"github.com/shopspring/decimal"
 )
 
+var (
+	decimalOne     = decimal.NewFromInt(1)
+	decimalNegOne  = decimal.NewFromInt(-1)
+	decimalHundred = decimal.NewFromInt(100)
+)
+
 type totals struct {
 	balance, credit, capital, realized, income, costs, deposits, withdrawals, floatingCapital decimal.Decimal
 	unknown                                                                                   bool
@@ -17,8 +23,14 @@ type totals struct {
 }
 
 func eventsBetween(events []Event, from, to int64) []Event {
+	if len(events) == 0 || to <= from {
+		return nil
+	}
 	a := sort.Search(len(events), func(i int) bool { return events[i].TimeMS >= from })
-	b := sort.Search(len(events), func(i int) bool { return events[i].TimeMS >= to })
+	if a == len(events) || events[a].TimeMS >= to {
+		return nil
+	}
+	b := a + sort.Search(len(events)-a, func(i int) bool { return events[a+i].TimeMS >= to })
 	return events[a:b]
 }
 
@@ -85,14 +97,22 @@ func SampleReason(sample Sample, events []Event) string {
 	if sample.Equity.Sub(sample.Credit).Sub(sample.Balance).Sub(sample.Floating).Abs().GreaterThan(sample.Tolerance) {
 		return "structural_mismatch"
 	}
-	windows := sample.Windows
-	if len(windows) == 0 {
-		windows = []ValuationWindow{{FromMS: sample.ObservedFromMS, ToMS: sample.ObservedToMS}}
+	if len(events) == 0 {
+		return ""
 	}
-	for _, window := range windows {
+	if len(sample.Windows) == 0 {
+		from, to := min(sample.ObservedFromMS-999, sample.TimeMS), max(sample.ObservedToMS+1, sample.TimeMS+1)
+		a := sort.Search(len(events), func(i int) bool { return events[i].TimeMS >= from })
+		if a < len(events) && events[a].TimeMS < to {
+			return "boundary_event"
+		}
+		return ""
+	}
+	for _, window := range sample.Windows {
 		from, to := min(window.FromMS-999, sample.TimeMS), max(window.ToMS+1, sample.TimeMS+1)
-		for _, event := range eventsBetween(events, from, to) {
-			if window.AccountID == "" || event.AccountID == window.AccountID {
+		a := sort.Search(len(events), func(i int) bool { return events[i].TimeMS >= from })
+		for i := a; i < len(events) && events[i].TimeMS < to; i++ {
+			if window.AccountID == "" || events[i].AccountID == window.AccountID {
 				return "boundary_event"
 			}
 		}
@@ -119,9 +139,18 @@ func Calculate(ctx context.Context, input Input, details bool) (Result, error) {
 		}
 	}
 	historyComplete := len(input.Coverage) == len(input.Samples)-1 && len(input.Samples) >= 2
-	for _, covered := range input.Coverage {
+	var uncoveredPrefix []int
+	if details {
+		uncoveredPrefix = make([]int, len(input.Coverage)+1)
+	}
+	for i, covered := range input.Coverage {
 		if !covered {
 			historyComplete = false
+			if details {
+				uncoveredPrefix[i+1] = uncoveredPrefix[i] + 1
+			}
+		} else if details {
+			uncoveredPrefix[i+1] = uncoveredPrefix[i]
 		}
 	}
 	q.HistoryComplete = historyComplete
@@ -150,12 +179,21 @@ func Calculate(ctx context.Context, input Input, details bool) (Result, error) {
 		m.CapitalNet, m.Deposits, m.Withdrawals = unavailable(profitReasons...), unavailable(profitReasons...), unavailable(profitReasons...)
 	}
 	reasons := make([]string, len(input.Samples))
+	var restCarriedPrefix []int
+	if details {
+		restCarriedPrefix = make([]int, len(input.Samples)+1)
+	}
 	for i, sample := range input.Samples {
 		reasons[i] = SampleReason(sample, input.Events)
 		if reasons[i] == "" {
 			q.ValidPoints++
 			if sample.RestCarried {
 				q.RestCarriedPoints++
+				if details {
+					restCarriedPrefix[i+1] = restCarriedPrefix[i] + 1
+				}
+			} else if details {
+				restCarriedPrefix[i+1] = restCarriedPrefix[i]
 			}
 			if sample.UnknownCadence {
 				q.UnknownCadence++
@@ -164,6 +202,8 @@ func Calculate(ctx context.Context, input Input, details bool) (Result, error) {
 				q.ObservedFromMS = sample.ObservedFromMS
 			}
 			q.ObservedToMS = sample.ObservedToMS
+		} else if details {
+			restCarriedPrefix[i+1] = restCarriedPrefix[i]
 		}
 	}
 	if len(input.Samples) < 2 {
@@ -206,9 +246,16 @@ func Calculate(ctx context.Context, input Input, details bool) (Result, error) {
 		m.NetProfit = unavailable(profitReasons...)
 	}
 	pathReasons := append([]string{}, profitReasons...)
-	nav, peak, cumulative, maximum := decimal.NewFromInt(1), decimal.NewFromInt(1), decimal.Zero, decimal.Zero
+	nav, peak, cumulative, maximum := decimalOne, decimalOne, decimal.Zero, decimal.Zero
+	returnPct, drawdown := decimal.Zero, decimal.Zero
 	segment, peakMS := 0, input.FromMS
-	var drawdown decimal.Decimal
+	canLink := len(tradeReasons) == 0 && len(capitalReasons) == 0
+	noIssues := len(tradeReasons) == 0 && len(profitReasons) == 0
+	if details {
+		result.Points = make([]Point, 0, len(input.Samples))
+	}
+	evIdx := sort.Search(len(input.Events), func(k int) bool { return input.Events[k].TimeMS >= input.FromMS })
+	prevSampleTime := input.FromMS
 	for i, sample := range input.Samples {
 		if i%256 == 0 {
 			if err := ctx.Err(); err != nil {
@@ -216,15 +263,41 @@ func Calculate(ctx context.Context, input Input, details bool) (Result, error) {
 			}
 		}
 		p := Point{TimeMS: sample.TimeMS, Reason: reasons[i]}
+		var eqSample decimal.Decimal
 		if p.Reason == "" {
-			p.StatisticalEquity = ptr(equity(sample))
+			eqSample = equity(sample)
+			p.StatisticalEquity = ptr(eqSample)
 		}
 		valid := i > 0 && reasons[i] == "" && reasons[i-1] == "" && i-1 < len(input.Coverage) && input.Coverage[i-1]
-		if valid && len(tradeReasons) == 0 && len(capitalReasons) == 0 {
+		if valid && canLink {
 			a := input.Samples[i-1]
-			events := eventsBetween(input.Events, a.TimeMS, sample.TimeMS)
-			period := totalEvents(events)
-			_, _, ok := reconcile(a, sample, period)
+			var events []Event
+			if a.TimeMS >= prevSampleTime && sample.TimeMS >= a.TimeMS {
+				for evIdx < len(input.Events) && input.Events[evIdx].TimeMS < a.TimeMS {
+					evIdx++
+				}
+				evEnd := evIdx
+				for evEnd < len(input.Events) && input.Events[evEnd].TimeMS < sample.TimeMS {
+					evEnd++
+				}
+				events = input.Events[evIdx:evEnd]
+				evIdx = evEnd
+				prevSampleTime = sample.TimeMS
+			} else {
+				events = eventsBetween(input.Events, a.TimeMS, sample.TimeMS)
+			}
+			var period totals
+			var ok bool
+			if len(events) == 0 {
+				if sample.Balance.Equal(a.Balance) && sample.Credit.Equal(a.Credit) {
+					ok = true
+				} else {
+					_, _, ok = reconcile(a, sample, period)
+				}
+			} else {
+				period = totalEvents(events)
+				_, _, ok = reconcile(a, sample, period)
+			}
 			if period.unknown {
 				valid = false
 				p.Reason = "unclassified_funds"
@@ -233,38 +306,66 @@ func Calculate(ctx context.Context, input Input, details bool) (Result, error) {
 				p.Reason = "reconciliation_mismatch"
 			}
 			if valid {
-				gain := equity(sample).Sub(equity(a)).Sub(period.capital)
-				denominator := equity(a)
-				for _, event := range events {
-					if event.Capital() {
-						weight := decimal.NewFromInt(sample.TimeMS-event.TimeMS).DivRound(decimal.NewFromInt(sample.TimeMS-a.TimeMS), 24)
-						denominator = denominator.Add(event.Amount.Mul(weight))
+				eqA := equity(a)
+				var gain decimal.Decimal
+				if len(events) == 0 {
+					gain = eqSample.Sub(eqA)
+				} else {
+					gain = eqSample.Sub(eqA).Sub(period.capital)
+				}
+				denominator := eqA
+				if len(events) > 0 {
+					var spanDec decimal.Decimal
+					spanReady := false
+					for _, event := range events {
+						if event.Capital() {
+							if !spanReady {
+								spanDec = decimal.NewFromInt(sample.TimeMS - a.TimeMS)
+								spanReady = true
+							}
+							weight := decimal.NewFromInt(sample.TimeMS-event.TimeMS).DivRound(spanDec, 24)
+							denominator = denominator.Add(event.Amount.Mul(weight))
+						}
 					}
 				}
-				if denominator.Sign() <= 0 || equity(a).Sign() <= 0 {
+				if denominator.Sign() <= 0 || eqA.Sign() <= 0 {
 					valid = false
 					p.Reason = "nonpositive_capital"
+				} else if gain.IsZero() {
+					if nav.GreaterThanOrEqual(peak) {
+						if result.Drawdown.TroughMS != 0 && result.Drawdown.RecoveredMS == nil {
+							stamp := sample.TimeMS
+							result.Drawdown.RecoveredMS = &stamp
+						}
+						peak, peakMS = nav, sample.TimeMS
+						drawdown = decimal.Zero
+					}
+					p.NetProfit, p.ReturnPct, p.DrawdownPct = ptr(cumulative), ptr(returnPct), ptr(drawdown)
+					q.ValidIntervals++
 				} else {
 					r := gain.DivRound(denominator, 24)
-					if r.LessThanOrEqual(decimal.NewFromInt(-1)) {
+					if r.LessThanOrEqual(decimalNegOne) {
 						valid = false
 						p.Reason = "return_chain_broken"
 					} else {
-						nav = nav.Mul(decimal.NewFromInt(1).Add(r)).Round(24)
+						nav = nav.Mul(decimalOne.Add(r)).Round(24)
 						cumulative = cumulative.Add(gain)
+						returnPct = nav.Sub(decimalOne).Mul(decimalHundred)
 						if nav.GreaterThanOrEqual(peak) {
-							if result.Drawdown.TroughMS != 0 && result.Drawdown.RecoveredMS == nil && nav.GreaterThanOrEqual(peak) {
+							if result.Drawdown.TroughMS != 0 && result.Drawdown.RecoveredMS == nil {
 								stamp := sample.TimeMS
 								result.Drawdown.RecoveredMS = &stamp
 							}
 							peak, peakMS = nav, sample.TimeMS
+							drawdown = decimal.Zero
+						} else {
+							drawdown = decimalOne.Sub(nav.DivRound(peak, 24)).Mul(decimalHundred)
 						}
-						drawdown = decimal.NewFromInt(1).Sub(nav.DivRound(peak, 24)).Mul(decimal.NewFromInt(100))
 						if drawdown.GreaterThan(maximum) {
 							maximum = drawdown
 							result.Drawdown = Drawdown{PeakMS: peakMS, TroughMS: sample.TimeMS}
 						}
-						p.NetProfit, p.ReturnPct, p.DrawdownPct = ptr(cumulative), ptr(nav.Sub(decimal.NewFromInt(1)).Mul(decimal.NewFromInt(100))), ptr(drawdown)
+						p.NetProfit, p.ReturnPct, p.DrawdownPct = ptr(cumulative), ptr(returnPct), ptr(drawdown)
 						q.ValidIntervals++
 					}
 				}
@@ -280,9 +381,9 @@ func Calculate(ctx context.Context, input Input, details bool) (Result, error) {
 		}
 		if !valid {
 			segment++
-			nav, peak, cumulative = decimal.NewFromInt(1), decimal.NewFromInt(1), decimal.Zero
+			nav, peak, cumulative, returnPct, drawdown = decimalOne, decimalOne, decimal.Zero, decimal.Zero, decimal.Zero
 			peakMS = sample.TimeMS
-			if reasons[i] == "" && len(tradeReasons) == 0 && len(profitReasons) == 0 {
+			if reasons[i] == "" && noIssues {
 				p.NetProfit, p.ReturnPct, p.DrawdownPct = ptr(decimal.Zero), ptr(decimal.Zero), ptr(decimal.Zero)
 			}
 		}
@@ -293,7 +394,7 @@ func Calculate(ctx context.Context, input Input, details bool) (Result, error) {
 	}
 	pathReasons = unique(pathReasons)
 	if len(pathReasons) == 0 && len(input.Samples) >= 2 && q.ValidIntervals == len(input.Samples)-1 {
-		m.ReturnPct, m.MaxDrawdownPct, m.CurrentDrawdownPct = known(nav.Sub(decimal.NewFromInt(1)).Mul(decimal.NewFromInt(100))), known(maximum), known(drawdown)
+		m.ReturnPct, m.MaxDrawdownPct, m.CurrentDrawdownPct = known(nav.Sub(decimalOne).Mul(decimalHundred)), known(maximum), known(drawdown)
 	} else {
 		m.ReturnPct, m.MaxDrawdownPct, m.CurrentDrawdownPct = unavailable(pathReasons...), unavailable(pathReasons...), unavailable(pathReasons...)
 		result.Drawdown = Drawdown{}
@@ -305,7 +406,7 @@ func Calculate(ctx context.Context, input Input, details bool) (Result, error) {
 	if details {
 		result.Points, result.Downsampled = reducePoints(result.Points)
 		var err error
-		result.Days, err = calendar(ctx, input)
+		result.Days, err = calendar(ctx, input, reasons, uncoveredPrefix, restCarriedPrefix)
 		if err != nil {
 			return result, err
 		}

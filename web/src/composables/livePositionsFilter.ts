@@ -21,16 +21,44 @@ function parseDecimal(value: string | null | undefined): ParsedDecimal | null {
   };
 }
 
+interface KeyedPosition {
+  item: Position;
+  profit: bigint | null;
+}
+
+const NON_ZERO_DIGIT_RE = /[1-9]/;
+
 function toScaledBigInt(parsed: ParsedDecimal, targetScale: number): bigint {
   const shift = targetScale - parsed.scale;
-  const raw = BigInt(parsed.digits + "0".repeat(Math.max(0, shift)));
+  const raw = shift > 0 ? BigInt(parsed.digits + "0".repeat(shift)) : BigInt(parsed.digits);
   return parsed.negative && raw !== 0n ? -raw : raw;
+}
+
+function formatScaledBigInt(sum: bigint, scale: number): string {
+  if (sum === 0n) return "0";
+  const negative = sum < 0n;
+  const abs = (negative ? -sum : sum).toString();
+  if (scale === 0) return negative ? `-${abs}` : abs;
+  const padded = abs.padStart(scale + 1, "0");
+  const whole = padded.slice(0, padded.length - scale);
+  const frac = padded.slice(padded.length - scale).replace(/0+$/, "");
+  const sign = negative ? "-" : "";
+  return frac ? `${sign}${whole}.${frac}` : `${sign}${whole}`;
+}
+
+function compareKeyedPosition(a: KeyedPosition, b: KeyedPosition): number {
+  if (a.profit === null && b.profit === null) return a.item.ticket - b.item.ticket;
+  if (a.profit === null) return -1;
+  if (b.profit === null) return 1;
+  if (a.profit < b.profit) return -1;
+  if (a.profit > b.profit) return 1;
+  return a.item.ticket - b.item.ticket;
 }
 
 export function isNegativeDecimal(value: string | null | undefined): boolean {
   const parsed = parseDecimal(value);
   if (!parsed || !parsed.negative) return false;
-  return BigInt(parsed.digits) > 0n;
+  return NON_ZERO_DIGIT_RE.test(parsed.digits);
 }
 
 export function compareDecimalStrings(a: string, b: string): number {
@@ -58,23 +86,86 @@ export function sumDecimalStrings(values: readonly string[]): string {
   for (const parsed of parsedList) {
     sum += toScaledBigInt(parsed, maxScale);
   }
-  if (sum === 0n) return "0";
-  const negative = sum < 0n;
-  const abs = (negative ? -sum : sum).toString();
-  if (maxScale === 0) return negative ? `-${abs}` : abs;
-  const padded = abs.padStart(maxScale + 1, "0");
-  const whole = padded.slice(0, padded.length - maxScale);
-  const frac = padded.slice(padded.length - maxScale).replace(/0+$/, "");
-  const sign = negative ? "-" : "";
-  return frac ? `${sign}${whole}.${frac}` : `${sign}${whole}`;
+  return formatScaledBigInt(sum, maxScale);
 }
 
 export function sortLivePositionItems(items: readonly Position[]): Position[] {
-  return [...items].sort((a, b) => {
-    const cmp = compareDecimalStrings(a.net_profit, b.net_profit);
-    if (cmp !== 0) return cmp;
-    return a.ticket - b.ticket;
-  });
+  const len = items.length;
+  if (len <= 1) return [...items];
+
+  const parsed: (ParsedDecimal | null)[] = new Array(len);
+  let maxScale = 0;
+  for (let i = 0; i < len; i++) {
+    const p = parseDecimal(items[i]!.net_profit);
+    parsed[i] = p;
+    if (p && p.scale > maxScale) maxScale = p.scale;
+  }
+
+  const keyed: KeyedPosition[] = new Array(len);
+  for (let i = 0; i < len; i++) {
+    const p = parsed[i];
+    keyed[i] = {
+      item: items[i]!,
+      profit: p ? toScaledBigInt(p, maxScale) : null,
+    };
+  }
+
+  keyed.sort(compareKeyedPosition);
+
+  const result: Position[] = new Array(len);
+  for (let i = 0; i < len; i++) {
+    result[i] = keyed[i]!.item;
+  }
+  return result;
+}
+
+export function filterLivePositionItems(
+  items: readonly Position[],
+  filter: LivePositionsFilter,
+): { items: Position[]; filtered_net_profit: string } {
+  const matched: Position[] = [];
+  const parsedProfits: (ParsedDecimal | null)[] = [];
+  let maxScale = 0;
+
+  for (const position of items) {
+    if (position.command !== 0 && position.command !== 1) continue;
+    if (filter.symbol && position.symbol !== filter.symbol) continue;
+    if (filter.side === "buy" && position.command !== 0) continue;
+    if (filter.side === "sell" && position.command !== 1) continue;
+    const parsed = parseDecimal(position.net_profit);
+    if (filter.lossOnly && (!parsed || !parsed.negative || !NON_ZERO_DIGIT_RE.test(parsed.digits))) continue;
+    matched.push(position);
+    parsedProfits.push(parsed);
+    if (parsed && parsed.scale > maxScale) maxScale = parsed.scale;
+  }
+
+  const len = matched.length;
+  if (len === 0) {
+    return { items: [], filtered_net_profit: "0" };
+  }
+
+  let sum = 0n;
+  const keyed: KeyedPosition[] = new Array(len);
+  for (let i = 0; i < len; i++) {
+    const p = parsedProfits[i];
+    const scaled = p ? toScaledBigInt(p, maxScale) : null;
+    if (scaled !== null) sum += scaled;
+    keyed[i] = { item: matched[i]!, profit: scaled };
+  }
+
+  if (len > 1) {
+    keyed.sort(compareKeyedPosition);
+  }
+
+  const sortedItems: Position[] = new Array(len);
+  for (let i = 0; i < len; i++) {
+    sortedItems[i] = keyed[i]!.item;
+  }
+
+  return {
+    items: sortedItems,
+    filtered_net_profit: formatScaledBigInt(sum, maxScale),
+  };
 }
 
 export function filterLivePositions(
@@ -85,22 +176,11 @@ export function filterLivePositions(
   const hasFilter = Boolean(filter.symbol || filter.side || filter.lossOnly);
   if (!hasFilter) return source;
 
-  const matched: Position[] = [];
-  const profits: string[] = [];
-  for (const position of source.items) {
-    if (position.command !== 0 && position.command !== 1) continue;
-    if (filter.symbol && position.symbol !== filter.symbol) continue;
-    if (filter.side === "buy" && position.command !== 0) continue;
-    if (filter.side === "sell" && position.command !== 1) continue;
-    if (filter.lossOnly && !isNegativeDecimal(position.net_profit)) continue;
-    matched.push(position);
-    profits.push(position.net_profit);
-  }
-
+  const filtered = filterLivePositionItems(source.items, filter);
   return {
     ...source,
-    items: sortLivePositionItems(matched),
-    filtered_net_profit: sumDecimalStrings(profits),
+    items: filtered.items,
+    filtered_net_profit: filtered.filtered_net_profit,
   };
 }
 

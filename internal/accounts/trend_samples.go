@@ -86,13 +86,14 @@ func (s *Service) visitPortfolioSnapshots(ctx context.Context, id string, from, 
 				FROM account_snapshots
 				WHERE account_id=? AND observed_to_ms>=? AND observed_to_ms<?
 				  AND (observed_to_ms+59999)/60000>?
+				  AND (observed_to_ms+59999)/60000<=(?+59999)/60000
 				GROUP BY (observed_to_ms+59999)/60000
 				ORDER BY (observed_to_ms+59999)/60000 LIMIT 2048
 			) AS b JOIN account_snapshots AS s ON s.account_id=? AND s.observed_to_ms=b.stamp
 			WHERE s.id=(SELECT id FROM account_snapshots WHERE account_id=s.account_id
 				AND observed_to_ms=s.observed_to_ms ORDER BY id DESC LIMIT 1)
 			ORDER BY b.bucket`
-		rows, err := s.Store.Read.WithContext(ctx).Raw(query, id, from, to, afterBucket, id).Rows()
+		rows, err := s.Store.Read.WithContext(ctx).Raw(query, id, from, to, afterBucket, to, id).Rows()
 		if err != nil {
 			return err
 		}

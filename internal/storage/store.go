@@ -79,13 +79,16 @@ var collectionEndpointsSchema string
 //go:embed migrations/021_history_checked_through.sql
 var historyCheckedThroughSchema string
 
+//go:embed migrations/022_performance_indexes.sql
+var performanceIndexesSchema string
+
 var ErrNotFound = gorm.ErrRecordNotFound
 var ErrConflict = errors.New("state conflict")
 var ErrDenied = errors.New("operation denied")
 var ErrClosed = errors.New("store closed")
 
 const ApplicationID = 0x50545841
-const SchemaVersion = 21
+const SchemaVersion = 22
 
 const (
 	defaultBusyTimeoutMS = 5000
@@ -260,6 +263,9 @@ func openSQL(path string, readOnly bool) (*sql.DB, error) {
 	q := url.Values{}
 	q.Add("_pragma", "foreign_keys(1)")
 	q.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", defaultBusyTimeoutMS))
+	q.Add("_pragma", "cache_size(-32768)")
+	q.Add("_pragma", "temp_store(MEMORY)")
+	q.Add("_pragma", "mmap_size(268435456)")
 	if readOnly {
 		q.Set("mode", "ro")
 	} else {
@@ -289,6 +295,7 @@ func openSQL(path string, readOnly bool) (*sql.DB, error) {
 func wrapGORM(db *sql.DB) (*gorm.DB, error) {
 	return gorm.Open(gormsqlite.New(gormsqlite.Config{Conn: db}), &gorm.Config{
 		SkipDefaultTransaction: true,
+		PrepareStmt:            true,
 		Logger:                 logger.Default.LogMode(logger.Silent),
 	})
 }
@@ -446,6 +453,11 @@ func migrate(db *sql.DB) (result error) {
 	}
 	if version < 21 {
 		if _, err = tx.Exec(historyCheckedThroughSchema); err != nil {
+			return err
+		}
+	}
+	if version < 22 {
+		if _, err = tx.Exec(performanceIndexesSchema); err != nil {
 			return err
 		}
 	}

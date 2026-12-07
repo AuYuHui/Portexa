@@ -5,7 +5,8 @@ import { profitTone } from "./analytics/performanceFormat";
 import type { Position } from "../types";
 
 defineProps<{ positions: Position[]; protocol: "mt4" | "mt5"; currency: string }>();
-const { t } = useI18n();
+const { t, locale } = useI18n();
+const ZERO_RE = /^0(?:\.0+)?$/;
 </script>
 
 <template>
@@ -27,7 +28,30 @@ const { t } = useI18n();
         </tr>
       </thead>
       <tbody>
-        <tr v-for="p in positions" :key="p.ticket" data-live-position>
+        <tr
+          v-for="p in positions"
+          :key="p.ticket"
+          v-memo="[
+            locale,
+            protocol,
+            currency,
+            p.symbol,
+            p.ticket,
+            p.command,
+            p.lots,
+            p.digits,
+            p.open_price,
+            p.current_price,
+            p.net_profit,
+            p.open_time_wall,
+            p.sl,
+            p.tp,
+            p.commission,
+            p.swap,
+            p.taxes,
+          ]"
+          data-live-position
+        >
           <td>
             <strong>{{ p.symbol }}</strong>
             <small class="cell-note num">#{{ p.ticket }}</small>
@@ -40,8 +64,8 @@ const { t } = useI18n();
           <td class="text-right num">{{ price(p.current_price, p.digits) }}</td>
           <td class="text-right num"><strong :class="profitTone(p.net_profit)">{{ signedMoney(p.net_profit) }}</strong></td>
           <td class="num">{{ wallTime(p.open_time_wall) }}</td>
-          <td class="text-right num">{{ /^0(?:\.0+)?$/.test(p.sl) ? "—" : price(p.sl, p.digits) }}</td>
-          <td class="text-right num">{{ /^0(?:\.0+)?$/.test(p.tp) ? "—" : price(p.tp, p.digits) }}</td>
+          <td class="text-right num">{{ ZERO_RE.test(p.sl) ? "—" : price(p.sl, p.digits) }}</td>
+          <td class="text-right num">{{ ZERO_RE.test(p.tp) ? "—" : price(p.tp, p.digits) }}</td>
           <td class="text-right num">{{ signedMoney(p.commission) }} {{ currency }}</td>
           <td class="text-right num">{{ signedMoney(p.swap) }} {{ currency }}</td>
           <td v-if="protocol === 'mt4'" class="text-right num">{{ signedMoney(p.taxes) }} {{ currency }}</td>

@@ -1,20 +1,28 @@
 <script setup lang="ts">
 import { ref, computed } from "vue";
 import { useQuery } from "@tanstack/vue-query";
-import { Cpu, ChevronDown, ChevronUp, Layers, Target } from "@lucide/vue";
+import { Cpu, ChevronDown, ChevronUp, Layers, RefreshCw, Target } from "@lucide/vue";
 import { api } from "../api";
 import { money, signedMoney } from "../format";
 import type { StrategyView } from "../types";
 
 const props = defineProps<{ accountId: string }>();
+const accountId = computed(() => props.accountId);
+const expanded = ref(false);
 
-const { data: strategy, isPending } = useQuery({
-  queryKey: ["strategy", computed(() => props.accountId)],
-  queryFn: () => api<StrategyView>(`/accounts/${props.accountId}/strategy`),
-  refetchInterval: 10_000,
+const { data: strategy, isPending, isFetching, isStale, refetch } = useQuery({
+  queryKey: ["strategy", accountId],
+  queryFn: () => api<StrategyView>(`/accounts/${accountId.value}/strategy`),
+  staleTime: 60_000,
+  refetchOnWindowFocus: false,
 });
 
-const expanded = ref(false);
+function toggleExpanded() {
+  expanded.value = !expanded.value;
+  if (expanded.value && isStale.value) {
+    void refetch();
+  }
+}
 
 const dominantText = computed(() => {
   if (!strategy.value?.active_grid.has_active) return "暂无持仓";
@@ -31,7 +39,7 @@ const dominantText = computed(() => {
 <template>
   <div v-if="strategy" class="compact-strategy-wrapper">
     <!-- 极简高密主控栏 (高度仅 ~38px，不占版面) -->
-    <div class="compact-bar" @click="expanded = !expanded">
+    <div class="compact-bar" @click="toggleExpanded">
       <div class="compact-left">
         <Cpu :size="15" class="icon-brand" />
         <span class="bar-title">策略诊断:</span>
@@ -52,11 +60,23 @@ const dominantText = computed(() => {
         </template>
       </div>
 
-      <button class="toggle-link" type="button" @click.stop="expanded = !expanded">
-        <span>{{ expanded ? "收起详情" : "展开量化详情" }}</span>
-        <ChevronUp v-if="expanded" :size="13" />
-        <ChevronDown v-else :size="13" />
-      </button>
+      <div class="compact-actions">
+        <button
+          class="refresh-link"
+          type="button"
+          title="刷新策略诊断"
+          aria-label="刷新策略诊断"
+          :disabled="isFetching"
+          @click.stop="refetch()"
+        >
+          <RefreshCw :size="13" :class="{ spin: isFetching }" />
+        </button>
+        <button class="toggle-link" type="button" @click.stop="toggleExpanded">
+          <span>{{ expanded ? "收起详情" : "展开量化详情" }}</span>
+          <ChevronUp v-if="expanded" :size="13" />
+          <ChevronDown v-else :size="13" />
+        </button>
+      </div>
     </div>
 
     <!-- 折叠展开的紧凑详细面板 (只在展开时显示，结构高度精简) -->
@@ -197,6 +217,35 @@ const dominantText = computed(() => {
 
 .item {
   font-size: 0.8rem;
+}
+
+.compact-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.refresh-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  background: transparent;
+  color: var(--color-muted, #64748b);
+  cursor: pointer;
+  padding: 4px;
+  border-radius: 4px;
+}
+
+.refresh-link:hover:not(:disabled) {
+  color: var(--color-brand-600, #059669);
+  background: #e2e8f0;
+}
+
+.refresh-link:disabled {
+  opacity: 0.5;
+  cursor: default;
 }
 
 .toggle-link {

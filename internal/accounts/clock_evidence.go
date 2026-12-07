@@ -12,6 +12,11 @@ import (
 const clockEvidenceLookback = clockEvidenceTTL + 48*time.Hour
 
 func clockEvidenceExpiry(server storage.Server, observation storage.ClockObservation) int64 {
+	entry, available := officialClockRule(server)
+	return clockEvidenceExpiryWithRule(entry, available, observation)
+}
+
+func clockEvidenceExpiryWithRule(entry timeRuleEntry, available bool, observation storage.ClockObservation) int64 {
 	observed := time.UnixMilli(observation.WindowToMS)
 	until := observed.Add(clockEvidenceTTL)
 	if marketrest.SupportedSymbol(observation.Symbol) {
@@ -19,11 +24,11 @@ func clockEvidenceExpiry(server storage.Server, observation storage.ClockObserva
 	}
 	// The pause is not an annual broker clock rule. A known DST change still
 	// terminates the old offset, including when that change occurs during rest.
-	if !sameOfficialClockPeriod(server, observed, until.Add(-time.Millisecond)) {
+	if !sameOfficialClockRulePeriod(entry, available, observed, until.Add(-time.Millisecond)) {
 		lo, hi := observed.UnixMilli(), until.UnixMilli()
 		for lo+1 < hi {
 			mid := lo + (hi-lo)/2
-			if sameOfficialClockPeriod(server, observed, time.UnixMilli(mid)) {
+			if sameOfficialClockRulePeriod(entry, available, observed, time.UnixMilli(mid)) {
 				lo = mid
 			} else {
 				hi = mid

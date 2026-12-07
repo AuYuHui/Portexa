@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bytes"
+	"context"
 	"crypto/md5"
 	"crypto/rand"
 	"encoding/binary"
@@ -25,6 +26,7 @@ const (
 // SyncOptions specifies optional parameters for account synchronization.
 // Unspecified or zero values default to secure random values or verified baselines.
 type SyncOptions struct {
+	Context            context.Context         // Optional context for challenge worker timeout/cancellation
 	InstallationNumber uint64                  // Client installation ID (randomly generated if 0)
 	DeviceID           string                  // 10-char alphanumeric device ID (randomly generated if empty)
 	ClientDeclaration  []byte                  // Raw UTF-16LE client declaration (built from DeviceID if nil)
@@ -149,7 +151,12 @@ func BuildSyncRequest(session *AuthSession, login uint64, opts ...SyncOptions) (
 		return nil, errors.New("missing extension 28 in session")
 	}
 
-	extRes, err := ComputeChallenge(session.Extension28)
+	var opt SyncOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+
+	extRes, err := ComputeChallengeContext(opt.Context, session.Extension28)
 	if err != nil {
 		return nil, fmt.Errorf("failed computing extension 28 confirmation: %w", err)
 	}
@@ -160,11 +167,6 @@ func BuildSyncRequest(session *AuthSession, login uint64, opts ...SyncOptions) (
 	emptyMD5 := md5.Sum(nil)
 	var tag28 [28]byte
 	copy(tag28[12:], emptyMD5[:])
-
-	var opt SyncOptions
-	if len(opts) > 0 {
-		opt = opts[0]
-	}
 
 	installNum := opt.InstallationNumber
 	if installNum == 0 {
@@ -332,30 +334,49 @@ func ParseSyncPayloadWithCache(payload []byte, login uint64, cachedSpecs map[str
 		PayloadBytes: len(payload),
 	}
 
-	// Parse positions (Tag 0x20) and orders (Tag 0x1F) if present
-	parseEmbeddedRecords(payload, res)
+	// Parse positions (Tag 0x20) and orders (Tag 0x1F) from the post-account trades section.
+	parseEmbeddedRecords(payload, end, res)
 	res.Account.Margin, res.Account.MarginAvailable, res.MarginSpecs = calculateNativeMargin(payload[:off], payload[end:], res, cachedSpecs)
 	return res, nil
 }
 
-func parseEmbeddedRecords(payload []byte, res *SyncResult) {
-	loginBytes := make([]byte, 8)
-	binary.LittleEndian.PutUint64(loginBytes, res.Account.Login)
+func parseEmbeddedRecords(payload []byte, start int, res *SyncResult) {
+	if start < 0 || start >= len(payload) {
+		return
+	}
+	var loginBuf [8]byte
+	binary.LittleEndian.PutUint64(loginBuf[:], res.Account.Login)
+	loginBytes := loginBuf[:]
 
-	seenTickets := make(map[uint64]bool)
+	var seenTickets map[uint64]bool
+	markSeen := func(ticket uint64) bool {
+		if seenTickets == nil {
+			seenTickets = make(map[uint64]bool, 4)
+		}
+		if seenTickets[ticket] {
+			return false
+		}
+		seenTickets[ticket] = true
+		return true
+	}
 
-	// 1. Scan for standard MT5 native 672-byte position/order records
+	// 1. Scan for standard MT5 native 672-byte position/order records using SIMD bytes.Index.
 	const rec672 = 672
-	for i := 0; i+rec672 <= len(payload); i++ {
-		if bytes.Equal(payload[i:i+8], loginBytes) {
+	if start+rec672 <= len(payload) {
+		scanEnd := len(payload) - rec672 + 8
+		for pos := start; pos+8 <= scanEnd; {
+			rel := bytes.Index(payload[pos:scanEnd], loginBytes)
+			if rel < 0 {
+				break
+			}
+			i := pos + rel
 			rec := payload[i : i+rec672]
 			symbol := decodeUTF16String(rec[48:112])
 			ticket := binary.LittleEndian.Uint64(rec[216:224])
 			if ticket == 0 {
 				ticket = binary.LittleEndian.Uint64(rec[208:216])
 			}
-			if len(symbol) >= 2 && ticket > 0 && !seenTickets[ticket] {
-				seenTickets[ticket] = true
+			if len(symbol) >= 2 && ticket > 0 && markSeen(ticket) {
 				openTime := binary.LittleEndian.Uint32(rec[32:36])
 				side := int(binary.LittleEndian.Uint32(rec[112:116]))
 				openPrice := math.Float64frombits(binary.LittleEndian.Uint64(rec[120:128]))
@@ -404,41 +425,53 @@ func parseEmbeddedRecords(payload []byte, res *SyncResult) {
 						Comment:  comment,
 					})
 				}
-				i += rec672 - 1
+				pos = i + rec672
+			} else {
+				pos = i + 1
 			}
 		}
 	}
 
-	// 2. Fallback to 793-byte tagged records if no 672-byte records found
-	if len(res.Positions) == 0 && len(res.Orders) == 0 {
-		recSize := 793
-		for i := 0; i+recSize <= len(payload); i++ {
+	// 2. Fallback to 793-byte tagged records if no 672-byte records found.
+	const recSize = 793
+	if len(res.Positions) == 0 && len(res.Orders) == 0 && start+recSize <= len(payload) {
+		tag1F := [5]byte{0x1F, 1, 0, 0, 0}
+		tag20 := [5]byte{0x20, 1, 0, 0, 0}
+		scanEnd := len(payload) - recSize + 5
+		for pos := start; pos+5 <= scanEnd; {
+			seg := payload[pos:scanEnd]
+			idx1 := bytes.Index(seg, tag1F[:])
+			idx2 := bytes.Index(seg, tag20[:])
+			if idx1 < 0 && idx2 < 0 {
+				break
+			}
+			rel := idx1
+			if rel < 0 || (idx2 >= 0 && idx2 < rel) {
+				rel = idx2
+			}
+			i := pos + rel
 			tag := payload[i]
-			if (tag == 0x1F || tag == 0x20) && i+5 <= len(payload) {
-				count := binary.LittleEndian.Uint32(payload[i+1 : i+5])
-				if count == 1 && i+recSize <= len(payload) {
-					rec := payload[i : i+recSize]
-					symbol := decodeUTF16String(rec[240:272])
-					if len(symbol) >= 2 {
-						ticket := binary.LittleEndian.Uint64(rec[4:12])
-						if !seenTickets[ticket] {
-							seenTickets[ticket] = true
-							if tag == 0x20 {
-								res.Positions = append(res.Positions, PositionSnapshot{
-									Ticket: ticket,
-									Symbol: symbol,
-								})
-							} else {
-								res.Orders = append(res.Orders, OrderSnapshot{
-									Ticket: ticket,
-									Symbol: symbol,
-								})
-							}
-							i += recSize - 1
-						}
+			rec := payload[i : i+recSize]
+			symbol := decodeUTF16String(rec[240:272])
+			if len(symbol) >= 2 {
+				ticket := binary.LittleEndian.Uint64(rec[4:12])
+				if markSeen(ticket) {
+					if tag == 0x20 {
+						res.Positions = append(res.Positions, PositionSnapshot{
+							Ticket: ticket,
+							Symbol: symbol,
+						})
+					} else {
+						res.Orders = append(res.Orders, OrderSnapshot{
+							Ticket: ticket,
+							Symbol: symbol,
+						})
 					}
+					pos = i + recSize
+					continue
 				}
 			}
+			pos = i + 1
 		}
 	}
 }
@@ -450,13 +483,47 @@ func packUint64(v uint64) []byte {
 }
 
 func decodeUTF16String(b []byte) string {
-	var words []uint16
+	n := len(b) / 2
+	if n == 0 {
+		return ""
+	}
+	var asciiBuf [64]byte
+	if n <= len(asciiBuf) {
+		asciiLen := 0
+		allASCII := true
+		for i := 0; i+2 <= len(b); i += 2 {
+			w := binary.LittleEndian.Uint16(b[i : i+2])
+			if w == 0 {
+				break
+			}
+			if w > 0x7F {
+				allASCII = false
+				break
+			}
+			asciiBuf[asciiLen] = byte(w)
+			asciiLen++
+		}
+		if allASCII {
+			if asciiLen == 0 {
+				return ""
+			}
+			return string(asciiBuf[:asciiLen])
+		}
+	}
+	var stackWords [64]uint16
+	words := stackWords[:0]
+	if n > len(stackWords) {
+		words = make([]uint16, 0, n)
+	}
 	for i := 0; i+2 <= len(b); i += 2 {
 		w := binary.LittleEndian.Uint16(b[i : i+2])
 		if w == 0 {
 			break
 		}
 		words = append(words, w)
+	}
+	if len(words) == 0 {
+		return ""
 	}
 	return string(utf16.Decode(words))
 }

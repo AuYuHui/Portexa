@@ -241,26 +241,31 @@ func (s *Service) Funds(ctx context.Context, id, cursor string, limit int, uncla
 			batchSize = max(batchSize, 50)
 		}
 		for {
-			query := fundingHistory(tx, account, snapshot).Where("o.command IN (6,7)")
-			if hasCursor {
-				query = query.Where("o.event_time_wall<? OR (o.event_time_wall=? AND o.ticket<?)", wall, wall, ticket)
+			var query *gorm.DB
+			if unclassified {
+				query = fundingHistory(tx, account, snapshot).Where("o.command=6")
+			} else {
+				query = fundingHistory(tx, account, snapshot).Where("o.command IN (6,7)")
 			}
+			if hasCursor {
+				query = query.Where("(o.event_time_wall,o.ticket)<(?,?)", wall, ticket)
+			}
+			query = withClassification(query)
 			if unclassified {
 				// Old cached results are candidates until the current rule evaluates
 				// them. Valid manual corrections always retain precedence.
-				query = withClassification(query).Where(`o.command=6 AND (CASE WHEN c.based_trade_revision=o.revision
+				query = query.Where(`(CASE WHEN c.based_trade_revision=o.revision
 					THEN c.category WHEN o.automatic_rule_version=? THEN o.automatic_category ELSE '' END)
 					IN ('','unclassified')`, FundingRuleVersion)
 			}
-			var orders []storage.HistoryOrder
-			if err := query.Select("o.*").Order("o.event_time_wall DESC,o.ticket DESC").Limit(batchSize).Scan(&orders).Error; err != nil {
+			var rows []fundOrderRow
+			if err := query.Select(`o.*,c.revision AS manual_revision,c.based_trade_revision AS manual_based_trade_revision,
+				c.category AS manual_category,c.reason AS manual_reason,c.created_at_ms AS manual_created_at_ms`).
+				Order("o.event_time_wall DESC,o.ticket DESC").Limit(batchSize).Scan(&rows).Error; err != nil {
 				return err
 			}
-			for _, order := range orders {
-				entry, err := readFundEntry(tx, order)
-				if err != nil {
-					return err
-				}
+			for _, row := range rows {
+				entry := fundEntryFromRow(row)
 				if unclassified && entry.Classification != nil && !entry.NeedsReview && entry.Classification.Category != "unclassified" {
 					continue
 				}
@@ -271,14 +276,41 @@ func (s *Service) Funds(ctx context.Context, id, cursor string, limit int, uncla
 				}
 				page.Items = append(page.Items, entry)
 			}
-			if !unclassified || len(orders) < batchSize {
+			if !unclassified || len(rows) < batchSize {
 				return nil
 			}
-			last := orders[len(orders)-1]
+			last := rows[len(rows)-1]
 			wall, ticket, hasCursor = int64(last.EventTimeWall), last.Ticket, true
 		}
 	})
 	return page, err
+}
+
+type fundOrderRow struct {
+	storage.HistoryOrder
+	ManualRevision           *int64
+	ManualBasedTradeRevision *int64
+	ManualCategory           *string
+	ManualReason             *string
+	ManualCreatedAtMS        *int64
+}
+
+func fundEntryFromRow(row fundOrderRow) FundEntry {
+	entry := FundEntry{HistoryOrder: row.HistoryOrder}
+	var manual *storage.CashFlowClassification
+	if row.ManualRevision != nil {
+		manual = &storage.CashFlowClassification{
+			AccountID:          row.AccountID,
+			Ticket:             row.Ticket,
+			Revision:           *row.ManualRevision,
+			BasedTradeRevision: *row.ManualBasedTradeRevision,
+			Category:           *row.ManualCategory,
+			Reason:             *row.ManualReason,
+			CreatedAtMS:        *row.ManualCreatedAtMS,
+		}
+	}
+	entry.Classification, entry.NeedsReview = effectiveFundClassification(row.HistoryOrder, manual)
+	return entry
 }
 
 func readFundEntry(tx *gorm.DB, order storage.HistoryOrder) (FundEntry, error) {
