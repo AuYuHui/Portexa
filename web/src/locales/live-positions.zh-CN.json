@@ -16,6 +16,16 @@
     "stopLoss": "止损价",
     "takeProfit": "止盈价",
     "swap": "隔夜费",
-    "taxes": "税费"
+    "taxes": "税费",
+    "streamLive": "实时连接中",
+    "streamConnecting": "连接中…",
+    "streamReconnecting": "重连中",
+    "streamMarketRest": "休市中",
+    "streamPaused": "采集已暂停",
+    "streamDegraded": "已降级",
+    "streamDegradedPolling": "已降级（轮询）",
+    "streamError": "连接中断",
+    "reconnect": "立即重连",
+    "accountRemoved": "该账户已被移除或不再可用。"
   }
 }

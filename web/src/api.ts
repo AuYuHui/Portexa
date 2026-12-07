@@ -3,16 +3,22 @@ let csrfToken = "";
 let expired: () => void = () => undefined;
 
 export class APIError extends Error {
+  status: number;
+
   constructor(
-    public status: number,
+    status: number,
     message: string,
   ) {
     super(message);
+    this.status = status;
   }
 }
 export function configureSession(csrf: string, onExpired: () => void) {
   csrfToken = csrf;
   expired = onExpired;
+}
+export function notifySessionExpired() {
+  expired();
 }
 export async function api<T>(
   path: string,

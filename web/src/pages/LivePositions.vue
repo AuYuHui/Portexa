@@ -1,59 +1,75 @@
 <script setup lang="ts">
 import { computed, shallowRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
-import { useQuery } from "@tanstack/vue-query";
 import { RefreshCw } from "@lucide/vue";
 import { api } from "../api";
 import { localizeMessage } from "../i18n";
 import { signedMoney } from "../format";
 import { useOrderAccount } from "../composables/useOrderAccount";
+import { useLivePositionsStream } from "../composables/useLivePositionsStream";
+import { filterLivePositions } from "../composables/livePositionsFilter";
 import OrderAccountSelect from "../components/OrderAccountSelect.vue";
 import LivePositionRows from "../components/LivePositionRows.vue";
+import LiveStreamBadge from "../components/LiveStreamBadge.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 import { trendDate } from "../components/charts/trendFormat";
 import { profitTone } from "../components/analytics/performanceFormat";
-import type { Position } from "../types";
-
-interface LivePositions {
-  account_id: string;
-  protocol: "mt4" | "mt5";
-  currency: string;
-  observed_to_ms: number | null;
-  sync_enabled: boolean;
-  sync_state: string;
-  stale: boolean;
-  market_rest: boolean;
-  total_count: number | null;
-  floating_net_profit: string | null;
-  filtered_net_profit: string | null;
-  symbols: string[];
-  items: Position[];
-}
 
 const { t } = useI18n();
 const { accounts, account, accountId, selectAccount, accountsError, accountsPending, refetchAccounts } = useOrderAccount();
 const symbol = shallowRef("");
-const side = shallowRef("");
+const side = shallowRef<"" | "buy" | "sell">("");
 const lossOnly = shallowRef(false);
 const symbols = shallowRef<string[]>([]);
 const syncingId = shallowRef("");
 const queued = shallowRef(false);
 const syncError = shallowRef("");
 const filtered = computed(() => Boolean(symbol.value || side.value || lossOnly.value));
-const { data, error, isPending, refetch } = useQuery({
-  queryKey: computed(() => ["live-positions", accountId.value, symbol.value, side.value, lossOnly.value] as const),
-  enabled: computed(() => Boolean(accountId.value)),
-  queryFn: ({ queryKey: [, id, instrument, direction, losses], signal }) => {
-    const params = new URLSearchParams();
-    if (instrument) params.set("symbol", instrument);
-    if (direction) params.set("side", direction);
-    if (losses) params.set("loss_only", "true");
-    const method = document.visibilityState === "visible" ? "POST" : "GET";
-    return api<LivePositions>(`/accounts/${id}/positions?${params}`, method, undefined, signal);
-  },
-  refetchInterval: 3_000,
-  refetchOnWindowFocus: "always",
+
+const {
+  data: rawData,
+  error,
+  errorCode,
+  isPending,
+  connectionState,
+  transport,
+  refreshNow,
+  reconnect,
+} = useLivePositionsStream({ accountId });
+
+const data = computed(() =>
+  rawData.value
+    ? filterLivePositions(rawData.value, {
+      symbol: symbol.value,
+      side: side.value,
+      lossOnly: lossOnly.value,
+    })
+    : null,
+);
+
+const showSyncStatusBadge = computed(() => {
+  const value = data.value;
+  if (!value) return false;
+  if (connectionState.value === "market_rest" && value.market_rest && !value.stale && value.sync_state === "succeeded") {
+    return false;
+  }
+  if (connectionState.value === "paused" && value.sync_state === "paused" && !value.stale) {
+    return false;
+  }
+  return true;
 });
+
+const canReconnect = computed(() =>
+  connectionState.value === "reconnecting"
+  || (connectionState.value === "degraded" && transport.value === "polling"),
+);
+
+const streamErrorMessage = computed(() => {
+  if (!error.value) return "";
+  if (errorCode.value === "account_removed") return t("livePositions.accountRemoved");
+  return localizeMessage(error.value.message);
+});
+
 watch(accountId, () => {
   symbol.value = "";
   side.value = "";
@@ -62,14 +78,18 @@ watch(accountId, () => {
   queued.value = false;
   syncError.value = "";
 }, { flush: "sync" });
-watch(data, (value) => {
+
+watch(rawData, (value) => {
   if (value?.account_id === accountId.value) symbols.value = value.symbols;
 }, { immediate: true });
+
 const symbolOptions = computed(() => symbol.value && !symbols.value.includes(symbol.value)
   ? [symbol.value, ...symbols.value] : symbols.value);
-watch(() => data.value?.observed_to_ms, (next, previous) => {
+
+watch(() => rawData.value?.observed_to_ms, (next, previous) => {
   if (next && previous !== undefined && next !== previous) queued.value = false;
 });
+
 async function collect() {
   const id = accountId.value;
   if (!id || syncingId.value || !(data.value?.sync_enabled ?? account.value?.sync_enabled)) return;
@@ -80,7 +100,9 @@ async function collect() {
     await api(`/accounts/${id}/sync`, "POST");
     if (id === accountId.value) {
       queued.value = true;
-      await refetch();
+      if (transport.value !== "sse" || connectionState.value !== "live") {
+        await refreshNow();
+      }
     }
   } catch (err) {
     if (id === accountId.value) syncError.value = (err as Error).message;
@@ -100,16 +122,26 @@ async function collect() {
     </header>
     <div class="live-toolbar">
       <OrderAccountSelect :account-id="accountId" :accounts="accounts" @select="selectAccount" />
+      <LiveStreamBadge v-if="accountId" :state="connectionState" :transport="transport" />
       <template v-if="data">
-        <StatusBadge :state="data.sync_state" :stale="data.stale" :rest="data.market_rest" />
+        <StatusBadge v-if="showSyncStatusBadge" :state="data.sync_state" :stale="data.stale" :rest="data.market_rest" />
         <span v-if="data.observed_to_ms" class="muted small" data-live-observed>
           {{ t("livePositions.lastSnapshot", { time: trendDate(data.observed_to_ms) }) }}
         </span>
       </template>
+      <button v-if="canReconnect" type="button" class="text-button" @click="reconnect">
+        {{ t("livePositions.reconnect") }}
+      </button>
     </div>
     <p v-if="accountsError || error" role="alert" class="notice notice-error">
-      {{ localizeMessage((accountsError || error)!.message) }}
-      <button class="text-button" @click="accountsError ? refetchAccounts() : refetch()">{{ t("overview.retry") }}</button>
+      {{ accountsError ? localizeMessage(accountsError.message) : streamErrorMessage }}
+      <button
+        type="button"
+        class="text-button"
+        @click="accountsError ? refetchAccounts() : (errorCode === 'account_removed' ? refetchAccounts() : refreshNow())"
+      >
+        {{ t("overview.retry") }}
+      </button>
     </p>
     <p v-if="syncError" role="alert" class="notice notice-error">{{ localizeMessage(syncError) }}</p>
     <p v-else-if="queued" role="status" class="notice notice-subtle">{{ t("account.snapshotCollectionQueued") }}</p>

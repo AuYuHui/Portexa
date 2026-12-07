@@ -8,6 +8,7 @@
     "check": "vue-tsc --noEmit && npm run i18n:check",
     "i18n:check": "x18n check",
     "i18n:ui": "x18n ui",
+    "test": "node --import ./tests/ts-loader.mjs --test tests/*.test.ts",
     "build": "npm run check && vite build"
   },
   "dependencies": {

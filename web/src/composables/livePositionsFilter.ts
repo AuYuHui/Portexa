@@ -1,0 +1,130 @@
+import type { Position } from "../types";
+import type { LivePositions, LivePositionsFilter } from "../types/livePositions";
+
+interface ParsedDecimal {
+  negative: boolean;
+  digits: string;
+  scale: number;
+}
+
+function parseDecimal(value: string | null | undefined): ParsedDecimal | null {
+  if (!value) return null;
+  const trimmed = value.trim();
+  const match = /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(trimmed);
+  if (!match) return null;
+  const whole = match[2] || "0";
+  const frac = match[3] || "";
+  return {
+    negative: match[1] === "-",
+    digits: whole + frac,
+    scale: frac.length,
+  };
+}
+
+function toScaledBigInt(parsed: ParsedDecimal, targetScale: number): bigint {
+  const shift = targetScale - parsed.scale;
+  const raw = BigInt(parsed.digits + "0".repeat(Math.max(0, shift)));
+  return parsed.negative && raw !== 0n ? -raw : raw;
+}
+
+export function isNegativeDecimal(value: string | null | undefined): boolean {
+  const parsed = parseDecimal(value);
+  if (!parsed || !parsed.negative) return false;
+  return BigInt(parsed.digits) > 0n;
+}
+
+export function compareDecimalStrings(a: string, b: string): number {
+  const left = parseDecimal(a);
+  const right = parseDecimal(b);
+  if (!left && !right) return 0;
+  if (!left) return -1;
+  if (!right) return 1;
+  const scale = Math.max(left.scale, right.scale);
+  const diff = toScaledBigInt(left, scale) - toScaledBigInt(right, scale);
+  return diff < 0n ? -1 : diff > 0n ? 1 : 0;
+}
+
+export function sumDecimalStrings(values: readonly string[]): string {
+  const parsedList: ParsedDecimal[] = [];
+  let maxScale = 0;
+  for (const value of values) {
+    const parsed = parseDecimal(value);
+    if (!parsed) continue;
+    parsedList.push(parsed);
+    if (parsed.scale > maxScale) maxScale = parsed.scale;
+  }
+  if (!parsedList.length) return "0";
+  let sum = 0n;
+  for (const parsed of parsedList) {
+    sum += toScaledBigInt(parsed, maxScale);
+  }
+  if (sum === 0n) return "0";
+  const negative = sum < 0n;
+  const abs = (negative ? -sum : sum).toString();
+  if (maxScale === 0) return negative ? `-${abs}` : abs;
+  const padded = abs.padStart(maxScale + 1, "0");
+  const whole = padded.slice(0, padded.length - maxScale);
+  const frac = padded.slice(padded.length - maxScale).replace(/0+$/, "");
+  const sign = negative ? "-" : "";
+  return frac ? `${sign}${whole}.${frac}` : `${sign}${whole}`;
+}
+
+export function sortLivePositionItems(items: readonly Position[]): Position[] {
+  return [...items].sort((a, b) => {
+    const cmp = compareDecimalStrings(a.net_profit, b.net_profit);
+    if (cmp !== 0) return cmp;
+    return a.ticket - b.ticket;
+  });
+}
+
+export function filterLivePositions(
+  source: LivePositions,
+  filter: LivePositionsFilter,
+): LivePositions {
+  if (source.observed_to_ms === null) return source;
+  const hasFilter = Boolean(filter.symbol || filter.side || filter.lossOnly);
+  if (!hasFilter) return source;
+
+  const matched: Position[] = [];
+  const profits: string[] = [];
+  for (const position of source.items) {
+    if (position.command !== 0 && position.command !== 1) continue;
+    if (filter.symbol && position.symbol !== filter.symbol) continue;
+    if (filter.side === "buy" && position.command !== 0) continue;
+    if (filter.side === "sell" && position.command !== 1) continue;
+    if (filter.lossOnly && !isNegativeDecimal(position.net_profit)) continue;
+    matched.push(position);
+    profits.push(position.net_profit);
+  }
+
+  return {
+    ...source,
+    items: sortLivePositionItems(matched),
+    filtered_net_profit: sumDecimalStrings(profits),
+  };
+}
+
+export function computeMarginLevelPercent(
+  equity: string | null | undefined,
+  margin: string | null | undefined,
+): string | null {
+  const eq = parseDecimal(equity);
+  const mg = parseDecimal(margin);
+  if (!eq || !mg) return null;
+  const mgInt = BigInt(mg.digits);
+  if (mgInt === 0n) return null;
+  const scale = Math.max(eq.scale, mg.scale);
+  const eqScaled = toScaledBigInt(eq, scale);
+  const mgScaled = toScaledBigInt(mg, scale);
+  if (mgScaled <= 0n) return null;
+  // Compute percentage with 2 decimal places: (eq * 10000) / mg rounded half-up.
+  const negative = eqScaled < 0n;
+  const absEq = negative ? -eqScaled : eqScaled;
+  const numerator = absEq * 10_000n;
+  const quotient = (numerator + mgScaled / 2n) / mgScaled;
+  if (quotient === 0n) return "0.00";
+  const digits = quotient.toString().padStart(3, "0");
+  const whole = digits.slice(0, digits.length - 2);
+  const frac = digits.slice(digits.length - 2);
+  return `${negative ? "-" : ""}${whole}.${frac}`;
+}

@@ -25,6 +25,9 @@ import {
   marginLevel,
 } from "../format";
 import type { Detail, Snapshot } from "../types";
+import { useLivePositionsStream } from "../composables/useLivePositionsStream";
+import { computeMarginLevelPercent } from "../composables/livePositionsFilter";
+import LiveStreamBadge from "../components/LiveStreamBadge.vue";
 import StatusBadge from "../components/StatusBadge.vue";
 import Modal from "../components/Modal.vue";
 import AccountForm from "../components/AccountForm.vue";
@@ -40,15 +43,41 @@ const route = useRoute();
 const router = useRouter();
 const id = computed(() => String(route.params.id));
 const sort = ref("ticket");
+const streamEnabled = ref(false);
+const {
+  data: liveData,
+  connectionState: liveState,
+  transport: liveTransport,
+  reconnect: reconnectLive,
+} = useLivePositionsStream({
+  accountId: id,
+  enabled: streamEnabled,
+});
 const { data, error, isPending } = useQuery({
   queryKey: ["account", id, sort],
   queryFn: () => api<Detail>(`/accounts/${id.value}?sort=${sort.value}`),
-  refetchInterval: 10_000,
+  refetchInterval: () => (liveState.value === "live" ? 30_000 : 10_000),
 });
+watch(
+  () => Boolean(data.value),
+  (ready) => {
+    streamEnabled.value = ready;
+  },
+  { immediate: true },
+);
+watch(
+  () => liveData.value?.observed_to_ms ?? null,
+  (observed) => {
+    if (observed && data.value && !data.value.account.snapshot) {
+      void queryClient.invalidateQueries({ queryKey: ["account", id.value] });
+      void queryClient.invalidateQueries({ queryKey: ["snapshots", id.value] });
+    }
+  },
+);
 const { data: snapshots, error: snapshotsError } = useQuery({
   queryKey: ["snapshots", id],
   queryFn: () => api<Snapshot[]>(`/accounts/${id.value}/snapshots?limit=10`),
-  refetchInterval: 10_000,
+  refetchInterval: () => (liveState.value === "live" ? 30_000 : 10_000),
 });
 const tab = ref("positions");
 const open = ref(false);
@@ -63,12 +92,82 @@ watch(id, () => {
   deleteOpen.value = false;
   deleteError.value = "";
 });
-const current = computed(() => data.value?.account.snapshot);
-const positions = computed(
-  () =>
-    data.value?.positions.filter((p) =>
-      tab.value === "positions" ? p.command <= 1 : p.command >= 2,
-    ) || [],
+const activeLive = computed(() => {
+  const live = liveData.value;
+  if (!live || live.account_id !== id.value) return null;
+  return live;
+});
+const liveAccount = computed(() => {
+  const base = data.value?.account;
+  if (!base) return null;
+  const live = activeLive.value;
+  if (!live) return base;
+  return {
+    ...base,
+    sync_enabled: live.sync_enabled,
+    sync_state: live.sync_state,
+    stale: live.stale,
+    market_rest: live.market_rest,
+  };
+});
+const showDetailSyncBadge = computed(() => {
+  const acct = liveAccount.value;
+  if (!acct) return false;
+  if (liveState.value === "market_rest" && acct.market_rest && !acct.stale && acct.sync_state === "succeeded") {
+    return false;
+  }
+  if (liveState.value === "paused" && acct.sync_state === "paused" && !acct.stale) {
+    return false;
+  }
+  return true;
+});
+const current = computed<Snapshot | null>(() => {
+  const base = data.value?.account.snapshot ?? null;
+  const live = activeLive.value;
+  if (!base || !live || live.observed_to_ms === null || live.observed_to_ms < base.observed_to_ms) {
+    return base;
+  }
+  const balance = live.balance ?? base.balance;
+  const credit = live.credit ?? base.credit;
+  const equity = live.equity ?? base.equity;
+  const floatingNetProfit = live.floating_net_profit ?? base.floating_net_profit;
+  const margin = live.margin !== undefined ? live.margin : base.margin;
+  const marginAvailable = live.margin !== undefined ? live.margin !== null : base.margin_available;
+  const nextMarginLevel =
+    equity === base.equity && margin === base.margin
+      ? base.margin_level
+      : marginAvailable
+        ? computeMarginLevelPercent(equity, margin)
+        : null;
+  return {
+    ...base,
+    observed_to_ms: live.observed_to_ms,
+    balance,
+    credit,
+    equity,
+    floating_net_profit: floatingNetProfit,
+    margin,
+    margin_available: marginAvailable,
+    margin_level: nextMarginLevel,
+  };
+});
+const openPositions = computed(() => {
+  const live = activeLive.value;
+  const baseObserved = data.value?.account.snapshot?.observed_to_ms ?? 0;
+  if (live && live.observed_to_ms !== null && live.observed_to_ms >= baseObserved) {
+    return [...live.items].sort((a, b) =>
+      sort.value === "open_time_wall"
+        ? a.open_time_wall - b.open_time_wall || a.ticket - b.ticket
+        : a.ticket - b.ticket,
+    );
+  }
+  return data.value?.positions.filter((p) => p.command <= 1) || [];
+});
+const pendingPositions = computed(
+  () => data.value?.positions.filter((p) => p.command >= 2) || [],
+);
+const positions = computed(() =>
+  tab.value === "positions" ? openPositions.value : pendingPositions.value,
 );
 async function requestSync() {
   busy.value = true;
@@ -180,11 +279,21 @@ async function deleteAccount() {
         {{ localizeMessage(message) }}
       </p>
       <div class="detail-status">
+        <LiveStreamBadge :state="liveState" :transport="liveTransport" />
         <StatusBadge
-          :state="data.account.sync_state"
-          :stale="data.account.stale"
-          :rest="data.account.market_rest"
-        /><span class="muted small">{{
+          v-if="showDetailSyncBadge && liveAccount"
+          :state="liveAccount.sync_state"
+          :stale="liveAccount.stale"
+          :rest="liveAccount.market_rest"
+        />
+        <button
+          v-if="liveState === 'reconnecting' || (liveState === 'degraded' && liveTransport === 'polling')"
+          type="button"
+          class="text-button"
+          @click="reconnectLive"
+        >
+          {{ t("livePositions.reconnect") }}
+        </button><span class="muted small">{{
           current
             ? t('account.latestSample', { value1: date(current.observed_from_ms), value2: date(current.observed_to_ms) })
             : t('account.noCompleteSnapshotYetFundsAndPositionsAre')
@@ -298,17 +407,13 @@ async function deleteAccount() {
               @click="tab = 'positions'"
             >
               {{ t('account.openPositions') }}
-              <span>{{
-                data.positions.filter((p) => p.command <= 1).length
-              }}</span></button
+              <span>{{ openPositions.length }}</span></button
             ><button
               :class="{ active: tab === 'pending' }"
               @click="tab = 'pending'"
             >
               {{ t('account.pendingOrders') }}
-              <span>{{
-                data.positions.filter((p) => p.command >= 2).length
-              }}</span>
+              <span>{{ pendingPositions.length }}</span>
             </button>
           </div>
           <label class="sort-label"

@@ -16,6 +16,16 @@
     "stopLoss": "Stop loss",
     "takeProfit": "Take profit",
     "swap": "Swap",
-    "taxes": "Taxes"
+    "taxes": "Taxes",
+    "streamLive": "Live stream",
+    "streamConnecting": "Connecting…",
+    "streamReconnecting": "Reconnecting",
+    "streamMarketRest": "Market rest",
+    "streamPaused": "Collection paused",
+    "streamDegraded": "Degraded",
+    "streamDegradedPolling": "Degraded (polling)",
+    "streamError": "Disconnected",
+    "reconnect": "Reconnect",
+    "accountRemoved": "This account has been removed or is no longer available."
   }
 }

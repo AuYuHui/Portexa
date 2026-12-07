@@ -46,7 +46,9 @@ export function setLocale(value: string) {
   }
 }
 
-watch(locale, (value) => { document.documentElement.lang = value; }, {
+watch(locale, (value) => {
+  if (typeof document !== "undefined") document.documentElement.lang = value;
+}, {
   immediate: true,
   flush: "sync",
 });
