@@ -123,6 +123,16 @@
     "wizardBannerPendingTitle": "Endpoint verification pending for {server}",
     "wizardBannerPendingDesc": "Complete independent verification and risk acceptance for this endpoint to connect accounts.",
     "wizardDismiss": "Dismiss",
-    "accountPreselectedHint": "Preselected server \"{server}\" and its recommended verified endpoint."
+    "accountPreselectedHint": "Preselected server \"{server}\" and its recommended verified endpoint.",
+    "directoryProbeAll": "Probe connectivity",
+    "directoryProbing": "Probing endpoints...",
+    "directorySelectReachable": "Select reachable ({count})",
+    "directoryProbeReachable": "Reachable · {ms} ms",
+    "directoryProbeUnreachable": "Unreachable · {reason}",
+    "directoryProbeUnreachableShort": "Unreachable",
+    "directoryProbeSummary": "Probed {total} candidate endpoint(s): {reachable} reachable, {unreachable} unreachable.",
+    "directoryProbeAutoSelected": "Auto-selected {selected} reachable unregistered endpoint(s).",
+    "directoryProbeAllReachableRegistered": "All reachable endpoints are already registered.",
+    "directoryProbeNoneReachable": "No candidate endpoint is directly reachable right now. Check network reachability or enter another address manually."
   }
 }

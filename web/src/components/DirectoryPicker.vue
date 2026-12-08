@@ -9,11 +9,18 @@ import {
   ShieldCheck,
   ChevronLeft,
   Server as ServerIcon,
+  Radar,
 } from "@lucide/vue";
 import { api } from "../api";
 import { refreshAccounts } from "../state";
 import { date } from "../format";
-import type { DirectoryCandidate, DirectoryServerName, Server } from "../types";
+import type {
+  DirectoryCandidate,
+  DirectoryEndpointProbeResult,
+  DirectoryProbeResult,
+  DirectoryServerName,
+  Server,
+} from "../types";
 
 const { t } = useI18n();
 
@@ -28,7 +35,23 @@ const risk = ref(false);
 const loading = ref(false);
 const searched = ref(false);
 const saving = ref(false);
+const probing = ref(false);
+const probeResults = ref<Record<number, DirectoryEndpointProbeResult>>({});
+const probeSummary = ref<{
+  total: number;
+  reachable: number;
+  unreachable: number;
+  autoSelected: number;
+} | null>(null);
 const error = ref("");
+const selectableReachableIndices = computed(() => {
+  if (!selected.value) return [];
+  return selected.value.endpoints
+    .map((access, index) => ({ access, index, probe: probeResults.value[index] }))
+    .filter((item) => item.probe?.ok && !registered(item.access))
+    .sort((a, b) => (a.probe?.latency_ms ?? 0) - (b.probe?.latency_ms ?? 0))
+    .map((item) => item.index);
+});
 const shown = computed(() =>
   props.server
     ? results.value.filter(
@@ -45,6 +68,9 @@ watch(
   ([value, protocol], _old, cleanup) => {
     selected.value = undefined;
     results.value = [];
+    probeResults.value = {};
+    probeSummary.value = null;
+    probing.value = false;
     searched.value = false;
     risk.value = false;
     error.value = "";
@@ -93,10 +119,57 @@ function choose(candidate: DirectoryCandidate | DirectoryServerName) {
     return;
   }
   selected.value = candidate;
+  probeResults.value = {};
+  probeSummary.value = null;
+  probing.value = false;
   const first = candidate.endpoints.findIndex((access) => !registered(access));
   endpointIndices.value = first < 0 ? [] : [first];
   risk.value = false;
   error.value = "";
+}
+
+function selectReachableEndpoints() {
+  endpointIndices.value = [...selectableReachableIndices.value];
+}
+
+async function probeCandidates() {
+  if (!selected.value || probing.value || saving.value) return;
+  const candidate = selected.value;
+  probing.value = true;
+  error.value = "";
+  try {
+    const res = await api<DirectoryProbeResult>("/server-directory/probe", "POST", {
+      candidate_id: candidate.id,
+    });
+    if (selected.value?.id !== candidate.id) return;
+    const map: Record<number, DirectoryEndpointProbeResult> = {};
+    let reachable = 0;
+    for (const item of res.results) {
+      map[item.index] = item;
+      if (item.ok) reachable++;
+    }
+    probeResults.value = map;
+    const autoIndices = candidate.endpoints
+      .map((access, index) => ({ access, index, probe: map[index] }))
+      .filter((item) => item.probe?.ok && !registered(item.access))
+      .sort((a, b) => (a.probe?.latency_ms ?? 0) - (b.probe?.latency_ms ?? 0))
+      .map((item) => item.index);
+    endpointIndices.value = autoIndices;
+    probeSummary.value = {
+      total: res.results.length,
+      reachable,
+      unreachable: Math.max(0, res.results.length - reachable),
+      autoSelected: autoIndices.length,
+    };
+  } catch (e) {
+    if (selected.value?.id === candidate.id) {
+      error.value = (e as Error).message;
+    }
+  } finally {
+    if (selected.value?.id === candidate.id) {
+      probing.value = false;
+    }
+  }
 }
 
 async function submit() {
@@ -230,12 +303,95 @@ async function submit() {
         </div>
       </div>
       <div class="field">
-        <strong>{{ t('directoryPicker.selectEndpoints') }}</strong>
+        <div class="directory-endpoints-head">
+          <strong>{{ t('directoryPicker.selectEndpoints') }}</strong>
+          <div class="directory-probe-actions">
+            <button
+              type="button"
+              class="btn directory-probe-btn"
+              data-directory-probe-all
+              :disabled="probing || saving"
+              @click="probeCandidates"
+            >
+              <LoaderCircle v-if="probing" :size="14" class="spin" />
+              <Radar v-else :size="14" />
+              {{
+                probing
+                  ? t('settingsOverhaul.directoryProbing')
+                  : t('settingsOverhaul.directoryProbeAll')
+              }}
+            </button>
+            <button
+              v-if="probeSummary && selectableReachableIndices.length > 0"
+              type="button"
+              class="btn directory-probe-btn"
+              data-directory-select-reachable
+              :disabled="probing || saving"
+              @click="selectReachableEndpoints"
+            >
+              {{
+                t('settingsOverhaul.directorySelectReachable', {
+                  count: selectableReachableIndices.length,
+                })
+              }}
+            </button>
+          </div>
+        </div>
+        <p
+          v-if="probeSummary"
+          class="directory-probe-summary"
+          :class="{ 'is-warn': probeSummary.reachable === 0 }"
+          data-directory-probe-summary
+          role="status"
+        >
+          {{
+            t('settingsOverhaul.directoryProbeSummary', {
+              total: probeSummary.total,
+              reachable: probeSummary.reachable,
+              unreachable: probeSummary.unreachable,
+            })
+          }}
+          <template v-if="probeSummary.autoSelected > 0">
+            {{
+              t('settingsOverhaul.directoryProbeAutoSelected', {
+                selected: probeSummary.autoSelected,
+              })
+            }}
+          </template>
+          <template v-else-if="probeSummary.reachable > 0">
+            {{ t('settingsOverhaul.directoryProbeAllReachableRegistered') }}
+          </template>
+          <template v-else>
+            {{ t('settingsOverhaul.directoryProbeNoneReachable') }}
+          </template>
+        </p>
         <label v-for="(access, index) in selected.endpoints" :key="index" class="checkbox-row">
-          <input v-model="endpointIndices" type="checkbox" :value="index" :disabled="saving || registered(access)" />
-          <span>
-            {{ t('directoryPicker.endpointOption', { number: index + 1, address: access.ip_address, port: access.port }) }}
-            <small v-if="registered(access)">{{ t('directoryPicker.alreadyRegistered') }}</small>
+          <input v-model="endpointIndices" type="checkbox" :value="index" :disabled="saving || probing || registered(access)" />
+          <span class="directory-endpoint-row">
+            <span>
+              {{ t('directoryPicker.endpointOption', { number: index + 1, address: access.ip_address, port: access.port }) }}
+            </span>
+            <span class="directory-endpoint-meta">
+              <small v-if="registered(access)">{{ t('directoryPicker.alreadyRegistered') }}</small>
+              <span
+                v-if="probeResults[index]"
+                class="directory-probe-pill"
+                :class="probeResults[index].ok ? 'is-ok' : 'is-fail'"
+                :data-directory-probe-status="probeResults[index].ok ? 'ok' : 'fail'"
+              >
+                {{
+                  probeResults[index].ok
+                    ? t('settingsOverhaul.directoryProbeReachable', {
+                        ms: probeResults[index].latency_ms,
+                      })
+                    : probeResults[index].error
+                      ? t('settingsOverhaul.directoryProbeUnreachable', {
+                          reason: localizeMessage(probeResults[index].error),
+                        })
+                      : t('settingsOverhaul.directoryProbeUnreachableShort')
+                }}
+              </span>
+            </span>
           </span>
         </label>
       </div>

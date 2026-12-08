@@ -17,12 +17,22 @@ import (
 
 const maxBackupEndpoints = 2
 
+const accountBoundEndpointSQL = "(o.endpoint_id = a.pinned_endpoint_id OR EXISTS (SELECT 1 FROM json_each(a.backup_endpoint_ids) WHERE value = o.endpoint_id))"
+
 func backupIDs(account storage.Account) []string {
 	ids := []string{}
 	// SQLite enforces valid JSON. The credential envelope authenticates the
 	// exact stored value, so a changed list cannot grant credential access.
 	_ = json.Unmarshal([]byte(account.BackupEndpointIDs), &ids)
 	return ids
+}
+
+func accountEndpointIDs(account storage.Account) []string {
+	return append([]string{account.PinnedEndpointID}, backupIDs(account)...)
+}
+
+func accountHasEndpoint(account storage.Account, endpointID string) bool {
+	return endpointID != "" && slices.Contains(accountEndpointIDs(account), endpointID)
 }
 
 func credentialAAD(account storage.Account) []byte {

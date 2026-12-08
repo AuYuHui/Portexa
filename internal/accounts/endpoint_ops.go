@@ -6,10 +6,12 @@ import (
 	"net"
 	"slices"
 	"strconv"
+	"sync"
 	"syscall"
 	"time"
 
 	"gorm.io/gorm"
+	"portexa/internal/discovery"
 	"portexa/internal/storage"
 	"portexa/mt4"
 	"portexa/mt5"
@@ -366,4 +368,100 @@ func (s *Service) RestoreEndpoint(ctx context.Context, endpointID string) (Endpo
 	}
 	view, err := s.endpointViewByID(ctx, endpointID)
 	return view, restored && view.Approved(), err
+}
+
+// DirectoryEndpointProbeResult is the zero-credential connectivity result for
+// one candidate endpoint returned by the server directory.
+type DirectoryEndpointProbeResult struct {
+	Index     int     `json:"index"`
+	OK        bool    `json:"ok"`
+	LatencyMS int64   `json:"latency_ms"`
+	ErrorCode *string `json:"error_code"`
+	Error     *string `json:"error"`
+}
+
+// DirectoryProbeResult is the HTTP/API response returned by POST /api/server-directory/probe.
+type DirectoryProbeResult struct {
+	CandidateID string                         `json:"candidate_id"`
+	ProbedAtMS  int64                          `json:"probed_at_ms"`
+	Results     []DirectoryEndpointProbeResult `json:"results"`
+}
+
+const maxDirectoryProbeConcurrency = 6
+
+// ProbeDirectoryCandidate performs concurrent, zero-credential TCP reachability
+// probes against all endpoints of a server-held directory candidate.
+func (s *Service) ProbeDirectoryCandidate(ctx context.Context, candidate discovery.Candidate) (DirectoryProbeResult, error) {
+	if len(candidate.Endpoints) == 0 {
+		return DirectoryProbeResult{}, &InputError{"目录未返回可探测的候选接入点"}
+	}
+	prober := s.Prober
+	if prober == nil {
+		prober = DefaultEndpointProbe
+	}
+	protocol := candidate.Protocol
+	if protocol == "" {
+		protocol = "mt4"
+	}
+	results := make([]DirectoryEndpointProbeResult, len(candidate.Endpoints))
+	sem := make(chan struct{}, min(maxDirectoryProbeConcurrency, len(candidate.Endpoints)))
+	var wg sync.WaitGroup
+	for idx, access := range candidate.Endpoints {
+		idx, access := idx, access
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				code := "canceled"
+				msg := SanitizeEndpointErrorSummary(code)
+				results[idx] = DirectoryEndpointProbeResult{Index: idx, OK: false, ErrorCode: &code, Error: &msg}
+				return
+			}
+			if !s.AllowTarget(access.IPAddress) || access.Port < 1 || access.Port > 65535 {
+				code := "target_blocked"
+				msg := ErrTarget.Error()
+				results[idx] = DirectoryEndpointProbeResult{Index: idx, OK: false, ErrorCode: &code, Error: &msg}
+				return
+			}
+			probeCtx, cancel := context.WithTimeout(ctx, defaultEndpointProbeTimeout)
+			outcome := prober(probeCtx, EndpointProbeTarget{
+				Protocol:   protocol,
+				ServerName: candidate.ServerName,
+				IPAddress:  access.IPAddress,
+				Port:       access.Port,
+			})
+			cancel()
+			latency := outcome.LatencyMS
+			if latency < 0 {
+				latency = 0
+			}
+			item := DirectoryEndpointProbeResult{
+				Index:     idx,
+				OK:        outcome.OK,
+				LatencyMS: latency,
+			}
+			if !outcome.OK {
+				code := outcome.ErrorCode
+				if code == "" {
+					code = "connection"
+				}
+				msg := outcome.Error
+				if msg == "" {
+					msg = SanitizeEndpointErrorSummary(code)
+				}
+				item.ErrorCode = &code
+				item.Error = &msg
+			}
+			results[idx] = item
+		}()
+	}
+	wg.Wait()
+	return DirectoryProbeResult{
+		CandidateID: candidate.ID,
+		ProbedAtMS:  s.Now().UnixMilli(),
+		Results:     results,
+	}, nil
 }

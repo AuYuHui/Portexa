@@ -90,3 +90,25 @@ func (s *Server) newDiscoveredEndpoint(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 201, endpoint)
 }
+
+type directoryProbeRequest struct {
+	CandidateID string `json:"candidate_id"`
+}
+
+func (s *Server) probeDirectoryCandidate(w http.ResponseWriter, r *http.Request) {
+	var input directoryProbeRequest
+	if !decode(w, r, &input) {
+		return
+	}
+	candidate, err := s.config.Directory.Candidate(input.CandidateID)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	result, err := s.accounts.ProbeDirectoryCandidate(r.Context(), candidate)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	writeJSON(w, 200, result)
+}

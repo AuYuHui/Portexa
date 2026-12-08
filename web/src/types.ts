@@ -397,3 +397,17 @@ export interface SystemStatus {
   collected_at_ms: number;
 }
 
+export interface DirectoryEndpointProbeResult {
+  index: number;
+  ok: boolean;
+  latency_ms: number;
+  error_code: string | null;
+  error: string | null;
+}
+
+export interface DirectoryProbeResult {
+  candidate_id: string;
+  probed_at_ms: number;
+  results: DirectoryEndpointProbeResult[];
+}
+

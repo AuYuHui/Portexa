@@ -133,6 +133,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /api/settings/collection", s.protected(s.updateCollectionSettings))
 	s.mux.HandleFunc("GET /api/servers", s.protected(s.servers))
 	s.mux.HandleFunc("GET /api/server-directory", s.protected(s.searchDirectory))
+	s.mux.HandleFunc("POST /api/server-directory/probe", s.protected(s.probeDirectoryCandidate))
 	s.mux.HandleFunc("POST /api/servers/discovered", s.protected(s.createDiscovered))
 	s.mux.HandleFunc("POST /api/servers/{id}/discovered-endpoints", s.protected(s.newDiscoveredEndpoint))
 	s.mux.HandleFunc("POST /api/servers", s.protected(s.createServer))

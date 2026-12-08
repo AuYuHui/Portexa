@@ -123,6 +123,16 @@
     "wizardBannerPendingTitle": "服务器 {server} 尚有接入点待核验",
     "wizardBannerPendingDesc": "完成该固定接入点的独立核验与风险确认后，即可继续接入该服务器的账户。",
     "wizardDismiss": "关闭提示",
-    "accountPreselectedHint": "已为你自动预选服务器「{server}」及其推荐已核验接入点。"
+    "accountPreselectedHint": "已为你自动预选服务器「{server}」及其推荐已核验接入点。",
+    "directoryProbeAll": "一键探测连通性",
+    "directoryProbing": "正在并发探测...",
+    "directorySelectReachable": "仅选可连通 ({count})",
+    "directoryProbeReachable": "可连通 · {ms} ms",
+    "directoryProbeUnreachable": "不可达 · {reason}",
+    "directoryProbeUnreachableShort": "不可达",
+    "directoryProbeSummary": "已探测 {total} 个候选接入点：{reachable} 个可连通，{unreachable} 个不可达。",
+    "directoryProbeAutoSelected": "已自动勾选 {selected} 个可连通且未登记的接入点。",
+    "directoryProbeAllReachableRegistered": "可连通接入点均已登记。",
+    "directoryProbeNoneReachable": "当前无直接可连通的候选接入点，可检查网络或手动录入其他地址。"
   }
 }
