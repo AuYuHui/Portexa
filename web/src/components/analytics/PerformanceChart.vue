@@ -22,6 +22,7 @@ import { Activity } from "@lucide/vue";
 import { t, locale } from "../../i18n";
 import { money, percent } from "../../format";
 import { chartAmount, findNearestPointByTime, trendDate } from "../charts/trendFormat";
+import { performanceReason } from "./performanceFormat";
 import type {
   PerformancePoint,
   PerformanceResult,
@@ -148,13 +149,17 @@ function draw() {
             : -1;
         const point = props.result.points[index];
         if (!point) return "";
-        return [
+        const lines = [
           trendDate(point.time_ms),
           `${t("analytics.netProfit")}  ${money(point.net_profit)} ${props.result.currency}`,
           `${t("analytics.return")}  ${percent(point.return_pct)}`,
           `${t("analytics.currentDrawdown")}  ${percent(point.drawdown_pct)}`,
           `${t("analytics.statisticalEquity")}  ${money(point.statistical_equity)} ${props.result.currency}`,
-        ].join("\n");
+        ];
+        if (point.reason) {
+          lines.push(performanceReason(point.reason));
+        }
+        return lines.join("\n");
       },
     },
     dataZoom: [

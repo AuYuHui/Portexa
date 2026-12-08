@@ -16,6 +16,8 @@ import { localizeMessage } from "../i18n";
 import { money, signedMoney, percent, positive } from "../format";
 import { trendDate } from "../components/charts/trendFormat";
 import {
+  hasVerifiedPerformanceSegments,
+  performanceReason,
   performanceReasons,
   performanceEvent,
 } from "../components/analytics/performanceFormat";
@@ -72,27 +74,59 @@ const ranges: { value: TrendRange; label: string }[] = [
   { value: "30d", label: "30D" },
   { value: "90d", label: "90D" },
 ];
+const hasVerifiedSegments = computed(() =>
+  result.value ? hasVerifiedPerformanceSegments(result.value) : false,
+);
+const assuranceLabel = computed(() => {
+  const current = result.value;
+  if (!current) return "";
+  if (current.quality.reasons.length) {
+    return hasVerifiedSegments.value
+      ? t("analyticsStatus.partialVerifiedBanner")
+      : t("analytics.partialEvidence");
+  }
+  return current.quality.aligned_start
+    ? t("analyticsStatus.alignedStartReady")
+    : t("analytics.evidenceReady");
+});
 const breakdown = computed(() =>
   result.value
     ? [
         {
           label: t("analytics.realized"),
-          value: result.value.metrics.realized.value,
+          value:
+            result.value.metrics.realized.value ??
+            result.value.verified_summary?.realized ??
+            null,
+          partial:
+            result.value.metrics.realized.value === null &&
+            result.value.verified_summary?.realized != null,
         },
         {
           label: t("analytics.floatingChange"),
-          value: result.value.metrics.floating_change.value,
+          value:
+            result.value.metrics.floating_change.value ??
+            result.value.verified_summary?.floating_change ??
+            null,
+          partial:
+            result.value.metrics.floating_change.value === null &&
+            result.value.verified_summary?.floating_change != null,
         },
         {
           label: t("analytics.otherIncome"),
           value: result.value.metrics.other_income.value,
+          partial: false,
         },
         {
           label: t("analytics.costs"),
           value: result.value.metrics.costs.value,
+          partial: false,
         },
       ]
     : [],
+);
+const hasPartialBreakdown = computed(() =>
+  breakdown.value.some((item) => item.partial),
 );
 watch(data, () => {
   selected.value = undefined;
@@ -219,11 +253,7 @@ function openDay(day: PerformanceDay) {
           class="performance-assurance"
           :class="{ 'has-issues': result.quality.reasons.length || data.stale }"
         >
-          <ShieldCheck :size="15" /><strong>{{
-            result.quality.reasons.length
-              ? t("analytics.partialEvidence")
-              : t("analytics.evidenceReady")
-          }}</strong
+          <ShieldCheck :size="15" /><strong>{{ assuranceLabel }}</strong
           ><span>{{
             t("analytics.observations", {
               valid: result.quality.valid_points,
@@ -238,17 +268,48 @@ function openDay(day: PerformanceDay) {
       </div>
       <p v-if="result.quality.reasons.length" class="notice notice-warning performance-evidence-note" data-analysis-reasons>
         {{ t('analytics.completedWithGaps') }} {{ performanceReasons(result.quality.reasons) }}
+        <template v-if="result.verified_summary">
+          {{
+            t("analyticsStatus.verifiedSummaryNotice", {
+              covered: result.verified_summary.intervals,
+              total: result.verified_summary.expected_intervals,
+              segments: result.verified_summary.segments,
+            })
+          }}
+        </template>
+      </p>
+      <p
+        v-if="result.quality.aligned_start && result.quality.effective_from_ms"
+        class="notice notice-subtle performance-evidence-note"
+        data-aligned-start
+      >
+        {{
+          t("analyticsStatus.alignedStartNotice", {
+            time: trendDate(result.quality.effective_from_ms),
+          })
+        }}
       </p>
       <p class="performance-scope-note" data-analysis-coverage>
         {{ t('analytics.coverageHint') }}
         <span v-if="result.quality.observed_from_ms">{{ t('analytics.firstObservation', { time: trendDate(result.quality.observed_from_ms) }) }}</span>
+        <span v-if="result.quality.expected_intervals && result.quality.covered_intervals !== undefined">
+          {{
+            t("analyticsStatus.historyIntervalCoverage", {
+              covered: result.quality.covered_intervals,
+              total: result.quality.expected_intervals,
+            })
+          }}
+        </span>
         <span v-if="result.quality.unknown_cadence">{{ t('analytics.legacySamples', { count: result.quality.unknown_cadence }) }}</span>
         <span v-if="result.quality.rest_carried_points" data-rest-evidence>{{ t('collectionSettings.restValuations', { count: result.quality.rest_carried_points }) }}</span>
       </p>
       <p v-if="account ? currentAccount?.protocol === 'mt5' : accounts?.some((item) => item.protocol === 'mt5')" class="muted small">{{ t("mt5.analyticsEstimate") }}</p>
       <PerformanceKpis :result="result" />
       <div class="performance-bridge">
-        <span>{{ t("analytics.profitBreakdown") }}</span
+        <span>
+          {{ t("analytics.profitBreakdown") }}
+          <small v-if="hasPartialBreakdown">{{ t("analyticsStatus.verifiedBreakdownTag") }}</small>
+        </span
         ><span v-for="item in breakdown" :key="item.label"
           >{{ item.label
           }}<strong
@@ -286,6 +347,9 @@ function openDay(day: PerformanceDay) {
         />
         <div v-if="selected" class="performance-selected" aria-live="polite">
           <strong>{{ trendDate(selected.time_ms) }}</strong
+          ><span v-if="selected.reason" class="warning-text">{{
+            performanceReason(selected.reason)
+          }}</span
           ><span
             >{{ t("analytics.netProfit") }}
             {{ signedMoney(selected.net_profit) }} {{ result.currency }}</span
@@ -343,7 +407,24 @@ function openDay(day: PerformanceDay) {
                   {{
                     result.quality.history_complete
                       ? t("analytics.covered")
-                      : t("analytics.insufficient")
+                      : result.quality.expected_intervals
+                        ? t("analyticsStatus.historyPartialCoverage", {
+                            covered: result.quality.covered_intervals ?? 0,
+                            total: result.quality.expected_intervals,
+                          })
+                        : t("analytics.insufficient")
+                  }}
+                </dd>
+              </div>
+              <div v-if="result.verified_summary">
+                <dt>{{ t("analyticsStatus.verifiedSegments") }}</dt>
+                <dd>
+                  {{
+                    t("analyticsStatus.verifiedCoverageBrief", {
+                      covered: result.verified_summary.intervals,
+                      total: result.verified_summary.expected_intervals,
+                      segments: result.verified_summary.segments,
+                    })
                   }}
                 </dd>
               </div>
@@ -386,6 +467,19 @@ function openDay(day: PerformanceDay) {
                 <dd>
                   {{ trendDate(result.quality.observed_from_ms) }} —
                   {{ trendDate(result.quality.observed_to_ms) }}
+                </dd>
+              </div>
+              <div v-if="result.quality.aligned_start && result.quality.effective_from_ms">
+                <dt>{{ t("analyticsStatus.effectiveWindow") }}</dt>
+                <dd>
+                  {{ trendDate(result.quality.effective_from_ms) }} —
+                  {{
+                    trendDate(
+                      result.quality.effective_to_ms ||
+                        result.quality.observed_to_ms ||
+                        result.to_ms,
+                    )
+                  }}
                 </dd>
               </div>
               <div>

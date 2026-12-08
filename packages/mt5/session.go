@@ -107,6 +107,7 @@ func OpenSession(ctx context.Context, cfg Config, opts SessionOptions) (*Session
 		MarketCache:     opts.MarketCache,
 		FullCatalog:     opts.FullCatalog,
 		DisableFallback: opts.DisableFallback,
+		DialTimeout:     opts.DialTimeout,
 		OnPhase:         opts.OnPhase,
 	}
 	descriptor, fullCatalog, mode, cachedSpecs, cachedSymbols := resolveCatalogPlan(cfg, snapOpts)

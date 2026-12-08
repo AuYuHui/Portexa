@@ -57,6 +57,9 @@ type SessionOptions struct {
 	ReadIdleTimeout time.Duration
 	// ConnectTimeout bounds TCP dial, authentication, and initial sync. Defaults to 20s.
 	ConnectTimeout time.Duration
+	// DialTimeout optionally bounds only TCP dial establishment during OpenSession.
+	// When <= 0, TCP dialing shares ConnectTimeout.
+	DialTimeout time.Duration
 	// CloseTimeout bounds waiting for the server's 0x0d disconnect echo before
 	// closing the socket. Defaults to 400ms.
 	CloseTimeout time.Duration

@@ -179,11 +179,21 @@ func Run(ctx context.Context, args []string) (result error) {
 			},
 			WALBytesProvider: syncer.FileWALBytes(dbPath),
 		})
-		handler, err := httpapi.New(authService, service, engine, httpapi.Config{Origin: *origin, DevelopmentHTTP: *dev, Static: os.DirFS(*webDir), Logger: logs.Logger})
+		backupDir := filepath.Join(abs, "backups")
+		handler, err := httpapi.New(authService, service, engine, httpapi.Config{
+			Origin:          *origin,
+			DevelopmentHTTP: *dev,
+			Static:          os.DirFS(*webDir),
+			Logger:          logs.Logger,
+			DataDir:         abs,
+			DBPath:          dbPath,
+			BackupDir:       backupDir,
+			StreamStatus:    engine,
+		})
 		if err != nil {
 			return err
 		}
-		return serve(ctx, *listen, handler, store, engine, filepath.Join(abs, "backups"), logger)
+		return serve(ctx, *listen, handler, store, engine, backupDir, logger)
 	}
 	return nil
 }

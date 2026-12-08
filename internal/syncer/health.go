@@ -4,6 +4,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"portexa/internal/accounts"
 )
 
 const (
@@ -33,12 +35,28 @@ type endpointHealth struct {
 	samplePos           int
 	ewmaMS              float64
 	hasLatency          bool
+	lastLatencyMS       int64
+	hasLastLatency      bool
+	lastSuccessAt       time.Time
+	lastFailureAt       time.Time
+	lastErrorCode       string
+	lastError           string
 	consecutiveFailures int
 	openLevel           int
 	openUntil           time.Time
 	halfOpenInFlight    bool
 	lastNetErrClass     string
 	netErrCounts        map[string]int
+}
+
+type probeHealth struct {
+	lastLatencyMS       int64
+	hasLatency          bool
+	consecutiveFailures int
+	lastErrorCode       string
+	lastError           string
+	lastSuccessAt       time.Time
+	lastFailureAt       time.Time
 }
 
 func (h *endpointHealth) state(now time.Time) string {
@@ -118,6 +136,8 @@ type EndpointHealthTracker struct {
 	cooldowns []time.Duration
 	nowFn     func() time.Time
 	entries   map[endpointKey]*endpointHealth
+	probes    map[string]*probeHealth
+	resets    map[string]int64
 }
 
 func NewEndpointHealthTracker(opts EndpointHealthOptions) *EndpointHealthTracker {
@@ -138,6 +158,8 @@ func NewEndpointHealthTracker(opts EndpointHealthOptions) *EndpointHealthTracker
 		cooldowns: cooldowns,
 		nowFn:     nowFn,
 		entries:   make(map[endpointKey]*endpointHealth),
+		probes:    make(map[string]*probeHealth),
+		resets:    make(map[string]int64),
 	}
 }
 
@@ -287,8 +309,18 @@ func (t *EndpointHealthTracker) ReleaseHalfOpen(accountID, endpointID string) {
 func (t *EndpointHealthTracker) RecordSuccess(accountID, endpointID string, duration time.Duration) CircuitTransition {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	now := t.now()
 	entry := t.getLocked(accountID, endpointID)
 	entry.recordSample(true, duration)
+	ms := duration.Milliseconds()
+	if ms < 0 {
+		ms = 0
+	}
+	entry.lastLatencyMS = ms
+	entry.hasLastLatency = true
+	entry.lastSuccessAt = now
+	entry.lastErrorCode = ""
+	entry.lastError = ""
 	wasOpen := !entry.openUntil.IsZero()
 	prevLevel := entry.openLevel
 	entry.consecutiveFailures = 0
@@ -318,6 +350,19 @@ func (t *EndpointHealthTracker) RecordFailureWithClass(accountID, endpointID str
 	entry.recordSample(false, duration)
 	entry.consecutiveFailures++
 	entry.halfOpenInFlight = false
+	ms := duration.Milliseconds()
+	if ms < 0 {
+		ms = 0
+	}
+	entry.lastLatencyMS = ms
+	entry.hasLastLatency = true
+	entry.lastFailureAt = now
+	errCode := netErrClass
+	if errCode == "" {
+		errCode = "connection"
+	}
+	entry.lastErrorCode = errCode
+	entry.lastError = accounts.SanitizeEndpointErrorSummary(errCode)
 	if netErrClass != "" {
 		entry.lastNetErrClass = netErrClass
 		if entry.netErrCounts == nil {
@@ -408,4 +453,201 @@ func (h *endpointHealth) recordSample(ok bool, duration time.Duration) {
 			h.ewmaMS = healthEWMAAlpha*ms + (1-healthEWMAAlpha)*h.ewmaMS
 		}
 	}
+}
+
+// RecordEndpointProbe records a read-only operator probe outcome for endpointID.
+// A successful probe refreshes latency/timestamp and clears open circuits on that endpoint.
+func (t *EndpointHealthTracker) RecordEndpointProbe(endpointID string, ok bool, latency time.Duration, errCode, errSummary string, at time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if at.IsZero() {
+		at = t.now()
+	}
+	ms := latency.Milliseconds()
+	if ms < 0 {
+		ms = 0
+	}
+	probe := t.probes[endpointID]
+	if probe == nil {
+		probe = &probeHealth{}
+		t.probes[endpointID] = probe
+	}
+	probe.lastLatencyMS = ms
+	probe.hasLatency = true
+	if ok {
+		probe.consecutiveFailures = 0
+		probe.lastErrorCode = ""
+		probe.lastError = ""
+		probe.lastSuccessAt = at
+		for key, entry := range t.entries {
+			if key.endpointID != endpointID {
+				continue
+			}
+			entry.consecutiveFailures = 0
+			entry.openLevel = 0
+			entry.openUntil = time.Time{}
+			entry.halfOpenInFlight = false
+			entry.lastErrorCode = ""
+			entry.lastError = ""
+			entry.lastSuccessAt = at
+			entry.lastLatencyMS = ms
+			entry.hasLastLatency = true
+		}
+		return
+	}
+	if errCode == "" {
+		errCode = "connection"
+	}
+	if errSummary == "" {
+		errSummary = accounts.SanitizeEndpointErrorSummary(errCode)
+	}
+	probe.consecutiveFailures++
+	probe.lastErrorCode = errCode
+	probe.lastError = errSummary
+	probe.lastFailureAt = at
+}
+
+// ResetEndpointHealth clears runtime failure/circuit and probe state for endpointID.
+func (t *EndpointHealthTracker) ResetEndpointHealth(endpointID string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.probes, endpointID)
+	for key := range t.entries {
+		if key.endpointID == endpointID {
+			delete(t.entries, key)
+		}
+	}
+	t.resets[endpointID] = t.now().UnixMilli()
+}
+
+// EndpointHealthSnapshots aggregates per-endpoint health across all tracked accounts and manual probes.
+func (t *EndpointHealthTracker) EndpointHealthSnapshots() map[string]accounts.EndpointHealthSnapshot {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := t.now()
+
+	type agg struct {
+		circuitState        string
+		openUntil           time.Time
+		lastLatencyMS       *int64
+		latestLatencyAt     time.Time
+		consecutiveFailures int
+		lastErrorCode       string
+		lastError           string
+		latestErrorAt       time.Time
+		lastSuccessAt       time.Time
+		lastFailureAt       time.Time
+		resetAtMS           int64
+	}
+	byEndpoint := make(map[string]*agg)
+	ensure := func(id string) *agg {
+		a := byEndpoint[id]
+		if a == nil {
+			a = &agg{resetAtMS: t.resets[id]}
+			byEndpoint[id] = a
+		}
+		return a
+	}
+
+	for id, resetMS := range t.resets {
+		a := ensure(id)
+		a.resetAtMS = resetMS
+	}
+
+	for key, entry := range t.entries {
+		a := ensure(key.endpointID)
+		st := entry.state(now)
+		if st == circuitStateOpen {
+			a.circuitState = circuitStateOpen
+			if entry.openUntil.After(a.openUntil) {
+				a.openUntil = entry.openUntil
+			}
+		} else if st == circuitStateHalfOpen && a.circuitState != circuitStateOpen {
+			a.circuitState = circuitStateHalfOpen
+		} else if a.circuitState == "" {
+			a.circuitState = circuitStateClosed
+		}
+		if entry.consecutiveFailures > a.consecutiveFailures {
+			a.consecutiveFailures = entry.consecutiveFailures
+		}
+		if entry.lastSuccessAt.After(a.lastSuccessAt) {
+			a.lastSuccessAt = entry.lastSuccessAt
+		}
+		if entry.lastFailureAt.After(a.lastFailureAt) {
+			a.lastFailureAt = entry.lastFailureAt
+		}
+		if entry.lastErrorCode != "" && !entry.lastFailureAt.IsZero() && !entry.lastFailureAt.Before(a.latestErrorAt) {
+			a.latestErrorAt = entry.lastFailureAt
+			a.lastErrorCode = entry.lastErrorCode
+			a.lastError = entry.lastError
+		}
+		obsAt := entry.lastSuccessAt
+		if entry.lastFailureAt.After(obsAt) {
+			obsAt = entry.lastFailureAt
+		}
+		if entry.hasLastLatency && (a.lastLatencyMS == nil || !obsAt.Before(a.latestLatencyAt)) {
+			v := entry.lastLatencyMS
+			a.lastLatencyMS = &v
+			a.latestLatencyAt = obsAt
+		}
+	}
+
+	for id, probe := range t.probes {
+		a := ensure(id)
+		if probe.lastSuccessAt.After(a.lastSuccessAt) {
+			a.lastSuccessAt = probe.lastSuccessAt
+		}
+		if probe.lastFailureAt.After(a.lastFailureAt) {
+			a.lastFailureAt = probe.lastFailureAt
+		}
+		if probe.consecutiveFailures > a.consecutiveFailures {
+			a.consecutiveFailures = probe.consecutiveFailures
+		}
+		if probe.lastErrorCode != "" && !probe.lastFailureAt.IsZero() && !probe.lastFailureAt.Before(a.latestErrorAt) {
+			a.latestErrorAt = probe.lastFailureAt
+			a.lastErrorCode = probe.lastErrorCode
+			a.lastError = probe.lastError
+		}
+		obsAt := probe.lastSuccessAt
+		if probe.lastFailureAt.After(obsAt) {
+			obsAt = probe.lastFailureAt
+		}
+		if probe.hasLatency && (a.lastLatencyMS == nil || !obsAt.Before(a.latestLatencyAt)) {
+			v := probe.lastLatencyMS
+			a.lastLatencyMS = &v
+			a.latestLatencyAt = obsAt
+		}
+	}
+
+	out := make(map[string]accounts.EndpointHealthSnapshot, len(byEndpoint))
+	for id, a := range byEndpoint {
+		snap := accounts.EndpointHealthSnapshot{
+			CircuitState:        a.circuitState,
+			LastLatencyMS:       a.lastLatencyMS,
+			ConsecutiveFailures: a.consecutiveFailures,
+			LastErrorCode:       a.lastErrorCode,
+			LastError:           a.lastError,
+			ResetAtMS:           a.resetAtMS,
+		}
+		if !a.lastSuccessAt.IsZero() {
+			v := a.lastSuccessAt.UnixMilli()
+			snap.LastSuccessAtMS = &v
+		}
+		if !a.lastFailureAt.IsZero() {
+			v := a.lastFailureAt.UnixMilli()
+			snap.LastFailureAtMS = &v
+		}
+		if a.circuitState == circuitStateOpen && now.Before(a.openUntil) {
+			v := a.openUntil.UnixMilli()
+			snap.CircuitOpenUntilMS = &v
+		}
+		// If the most recent observation overall is a success, clear trailing failures.
+		if !a.lastSuccessAt.IsZero() && (a.lastFailureAt.IsZero() || a.lastSuccessAt.After(a.lastFailureAt)) && snap.CircuitOpenUntilMS == nil {
+			snap.ConsecutiveFailures = 0
+			snap.LastErrorCode = ""
+			snap.LastError = ""
+		}
+		out[id] = snap
+	}
+	return out
 }

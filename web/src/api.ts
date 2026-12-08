@@ -1,4 +1,5 @@
 import { t } from "./i18n";
+import type { SystemStatus } from "./types";
 let csrfToken = "";
 let expired: () => void = () => undefined;
 
@@ -48,4 +49,8 @@ export async function api<T>(
     );
   }
   return result as T;
+}
+
+export function fetchSystemStatus(signal?: AbortSignal): Promise<SystemStatus> {
+  return api<SystemStatus>("/system/status", "GET", undefined, signal);
 }

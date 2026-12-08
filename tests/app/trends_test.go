@@ -136,7 +136,11 @@ func TestAssetTrendPortfolioMembershipMissingDataAndPause(t *testing.T) {
 	if err := f.Accounts.UpdateAccount(t.Context(), usd.ID, accounts.AccountPatch{SyncEnabled: &paused}); err != nil {
 		t.Fatal(err)
 	}
-	now = start.Add(5 * time.Minute)
+	now = start.Add(195 * time.Second)
+	trendSample(t, f, usc, now, 100300)
+	now = start.Add(200 * time.Second)
+	trendSample(t, f, newcomer, now, 301)
+	now = start.Add(6 * time.Minute)
 	view, err := f.Accounts.PortfolioTrend(t.Context(), trendRange(start, now, "USD"))
 	if err != nil || view.PendingAccounts != 1 || view.ExcludedAccounts != 1 {
 		t.Fatal("scope unavailable", view, err)
@@ -149,14 +153,15 @@ func TestAssetTrendPortfolioMembershipMissingDataAndPause(t *testing.T) {
 		byTime[point.TimeMS] = point
 	}
 	first, second, third, missing := byTime[start.Add(time.Minute).UnixMilli()], byTime[start.Add(2*time.Minute).UnixMilli()],
-		byTime[start.Add(3*time.Minute).UnixMilli()], byTime[start.Add(4*time.Minute).UnixMilli()]
+		byTime[start.Add(3*time.Minute).UnixMilli()], byTime[start.Add(5*time.Minute).UnixMilli()]
 	if first.Balance == nil || first.Balance.String() != "2000" || first.ExpectedAccounts != 2 || second.ExpectedAccounts != 2 {
 		t.Fatal("future membership rewrote the past", first, second)
 	}
 	if third.Balance == nil || third.Balance.String() != "2304" || third.ExpectedAccounts != 3 || third.Segment == second.Segment {
 		t.Fatal("inclusion joined as trading performance or pause removed a member", third, second)
 	}
-	if missing.Equity != nil || missing.ExpectedAccounts != 3 || missing.Reason != "missing_samples" {
+	if missing.Equity != nil || missing.ExpectedAccounts != 3 || missing.IncludedAccounts != 2 || missing.Reason != "missing_samples" ||
+		len(missing.MissingAccounts) != 1 || missing.MissingAccounts[0] != usd.Label {
 		t.Fatal("missing member became zero or stale value", missing)
 	}
 }
@@ -171,25 +176,25 @@ func TestAssetTrendPortfolioRejectsSkewAndChangedUnit(t *testing.T) {
 	b := f.Account(t, server, endpoint, 9302, "USD")
 	now = start.Add(time.Minute)
 	first := trendSample(t, f, a, now, 1000)
-	now = start.Add(90 * time.Second)
+	now = start.Add(150 * time.Second)
 	trendSample(t, f, b, now, 1000)
 	if err := f.Store.Write(t.Context(), storage.High, func(tx *gorm.DB) error {
 		return tx.Model(&first).Update("observed_from_ms", start.Add(-time.Millisecond).UnixMilli()).Error
 	}); err != nil {
 		t.Fatal(err)
 	}
-	now = start.Add(121 * time.Second)
-	input := trendRange(start.Add(120*time.Second), now, "USD")
+	now = start.Add(181 * time.Second)
+	input := trendRange(start.Add(180*time.Second), now, "USD")
 	view, err := f.Accounts.PortfolioTrend(t.Context(), input)
 	if err != nil || len(view.Points) != 1 || view.Points[0].Equity != nil || view.Points[0].Reason != "sampling_skew" {
 		t.Fatal("combined sample span ignored", view, err)
 	}
-	now = start.Add(100 * time.Second)
+	now = start.Add(160 * time.Second)
 	confirmed := false
 	if err := f.Accounts.UpdateAccount(t.Context(), b.ID, accounts.AccountPatch{ConfirmUnit: &confirmed}); err != nil {
 		t.Fatal(err)
 	}
-	now = start.Add(121 * time.Second)
+	now = start.Add(181 * time.Second)
 	view, err = f.Accounts.PortfolioTrend(t.Context(), input)
 	if err != nil || view.Points[0].Equity != nil || view.Points[0].Reason != "unit_changed" {
 		t.Fatal("old confirmation survived unit change", view, err)

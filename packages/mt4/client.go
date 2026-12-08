@@ -51,7 +51,7 @@ func authenticateAndSync(ctx context.Context, config Config, options Options, ti
 			options.OnPhase(event)
 		}
 	}
-	conn, err := openWithTimeout(ctx, config, true, timeout, options.OnPhase)
+	conn, err := openWithTimeout(ctx, config, true, timeout, options.DialTimeout, options.OnPhase)
 	if err != nil {
 		return nil, Result{}, protocol.SessionResult{}, err
 	}
@@ -152,10 +152,10 @@ type connection struct {
 }
 
 func open(ctx context.Context, config Config, requireServer bool, onPhase func(PhaseEvent)) (*connection, error) {
-	return openWithTimeout(ctx, config, requireServer, sessionTimeout, onPhase)
+	return openWithTimeout(ctx, config, requireServer, sessionTimeout, 0, onPhase)
 }
 
-func openWithTimeout(ctx context.Context, config Config, requireServer bool, timeout time.Duration, onPhase func(PhaseEvent)) (*connection, error) {
+func openWithTimeout(ctx context.Context, config Config, requireServer bool, timeout time.Duration, dialTimeout time.Duration, onPhase func(PhaseEvent)) (*connection, error) {
 	if config.PasswordType != InvestorPassword {
 		return nil, &Error{Code: ReadOnlyRequired, Operation: "config", NetClass: NetErrOther}
 	}
@@ -175,7 +175,11 @@ func openWithTimeout(ctx context.Context, config Config, requireServer bool, tim
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	connectStarted := time.Now()
-	socket, err := (&net.Dialer{}).DialContext(ctx, "tcp", config.Address)
+	dialer := &net.Dialer{}
+	if dialTimeout > 0 {
+		dialer.Timeout = dialTimeout
+	}
+	socket, err := dialer.DialContext(ctx, "tcp", config.Address)
 	if err != nil {
 		ctxErr := ctx.Err()
 		cancel()

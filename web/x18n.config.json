@@ -6,7 +6,9 @@
   "resources": [
     { "pattern": "src/locales/{locale}.json" },
     { "pattern": "src/locales/live-positions.{locale}.json" },
-    { "pattern": "src/locales/order-history.{locale}.json" }
+    { "pattern": "src/locales/order-history.{locale}.json" },
+    { "pattern": "src/locales/metrics-display.{locale}.json" },
+    { "pattern": "src/locales/settings-overhaul.{locale}.json" }
   ],
   "usage": {
     "include": ["src/**/*.vue", "src/**/*.ts"],

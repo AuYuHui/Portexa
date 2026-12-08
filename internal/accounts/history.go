@@ -50,16 +50,61 @@ func historyScope(tx *gorm.DB, account storage.Account, day ServerDay) *gorm.DB 
 	return tx.Model(&storage.HistoryCoverage{}).Where("account_id=? AND unit_revision=? AND time_ruleset_id=?", account.ID, account.UnitRevision, day.TimeRulesetID)
 }
 
-func prepareHistory(tx *gorm.DB, account storage.Account, day ServerDay) error {
+// accountIncludedWall resolves account.IncludedAtMS into raw server wall-clock
+// seconds. Any history_coverage window with end_wall <= includedWall lies
+// strictly before account inclusion.
+func accountIncludedWall(tx *gorm.DB, server storage.Server, account storage.Account, day ServerDay) (uint32, bool) {
+	if account.IncludedAtMS == nil || *account.IncludedAtMS <= 0 {
+		return 0, false
+	}
+	stamp := *account.IncludedAtMS
+	if wall, ok := serverWallTime(day.timeRules, stamp); ok {
+		return wall, true
+	}
+	margin := int64(26 * time.Hour / time.Millisecond)
+	ctx := tx.Statement.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	entries, _, err := historicalTimeEntries(ctx, tx, server, max(0, stamp-margin), stamp+margin)
+	if err != nil {
+		return 0, false
+	}
+	return serverWallTime(entries, stamp)
+}
+
+func accountWideHistoryPermanent(code string) bool {
+	switch code {
+	case "read_only_required", "server_rejected", "invalid_config":
+		return true
+	default:
+		return false
+	}
+}
+
+func prepareHistory(tx *gorm.DB, account storage.Account, day ServerDay, includedWall uint32, hasIncluded bool) error {
 	var count int64
 	if err := historyScope(tx, account, day).Count(&count).Error; err != nil {
 		return err
 	}
 	if count == 0 && day.Start > 0 {
-		backfill := storage.HistoryCoverage{ID: storage.NewID(), AccountID: account.ID, UnitRevision: account.UnitRevision,
-			TimeRulesetID: day.TimeRulesetID, StartWall: 0, EndWall: day.Start + 1, State: "pending"}
-		if err := tx.Create(&backfill).Error; err != nil {
-			return err
+		if hasIncluded && includedWall > 0 && includedWall < day.Start {
+			// Isolate pre-inclusion backfill [0, includedWall) from post-inclusion
+			// history [includedWall, day.Start+1) so ancient failures or splits
+			// never block or delay post-inclusion coverage.
+			pre := storage.HistoryCoverage{ID: storage.NewID(), AccountID: account.ID, UnitRevision: account.UnitRevision,
+				TimeRulesetID: day.TimeRulesetID, StartWall: 0, EndWall: includedWall, State: "pending"}
+			post := storage.HistoryCoverage{ID: storage.NewID(), AccountID: account.ID, UnitRevision: account.UnitRevision,
+				TimeRulesetID: day.TimeRulesetID, StartWall: includedWall, EndWall: day.Start + 1, State: "pending"}
+			if err := tx.Create(&[]storage.HistoryCoverage{pre, post}).Error; err != nil {
+				return err
+			}
+		} else {
+			backfill := storage.HistoryCoverage{ID: storage.NewID(), AccountID: account.ID, UnitRevision: account.UnitRevision,
+				TimeRulesetID: day.TimeRulesetID, StartWall: 0, EndWall: day.Start + 1, State: "pending"}
+			if err := tx.Create(&backfill).Error; err != nil {
+				return err
+			}
 		}
 	}
 	if count > 0 {
@@ -68,10 +113,20 @@ func prepareHistory(tx *gorm.DB, account storage.Account, day ServerDay) error {
 			return err
 		}
 		if end > 0 && end < day.Start {
-			gap := storage.HistoryCoverage{ID: storage.NewID(), AccountID: account.ID, UnitRevision: account.UnitRevision,
-				TimeRulesetID: day.TimeRulesetID, StartWall: end - 1, EndWall: day.Start + 1, State: "pending"}
-			if err := tx.Create(&gap).Error; err != nil {
-				return err
+			if hasIncluded && end-1 < includedWall && includedWall < day.Start {
+				pre := storage.HistoryCoverage{ID: storage.NewID(), AccountID: account.ID, UnitRevision: account.UnitRevision,
+					TimeRulesetID: day.TimeRulesetID, StartWall: end - 1, EndWall: includedWall, State: "pending"}
+				post := storage.HistoryCoverage{ID: storage.NewID(), AccountID: account.ID, UnitRevision: account.UnitRevision,
+					TimeRulesetID: day.TimeRulesetID, StartWall: includedWall, EndWall: day.Start + 1, State: "pending"}
+				if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&[]storage.HistoryCoverage{pre, post}).Error; err != nil {
+					return err
+				}
+			} else {
+				gap := storage.HistoryCoverage{ID: storage.NewID(), AccountID: account.ID, UnitRevision: account.UnitRevision,
+					TimeRulesetID: day.TimeRulesetID, StartWall: end - 1, EndWall: day.Start + 1, State: "pending"}
+				if err := tx.Create(&gap).Error; err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -101,7 +156,8 @@ func (s *Service) RequestHistory(ctx context.Context, id string) error {
 		if err != nil {
 			return err
 		}
-		if err := prepareHistory(tx, account, day); err != nil {
+		includedWall, hasIncluded := accountIncludedWall(tx, server, account, day)
+		if err := prepareHistory(tx, account, day, includedWall, hasIncluded); err != nil {
 			return err
 		}
 		// A pending, previously checked window has already been queued for
@@ -166,10 +222,16 @@ func (s *Service) ClaimHistory(ctx context.Context, id string) (HistoryJob, erro
 		if snapshot.UnitRevision != a.UnitRevision {
 			return ErrPaused
 		}
-		if err = prepareHistory(tx, a, job.Day); err != nil {
+		includedWall, hasIncluded := accountIncludedWall(tx, server, a, job.Day)
+		if err = prepareHistory(tx, a, job.Day, includedWall, hasIncluded); err != nil {
 			return err
 		}
 		day := job.Day
+		if job.MT5Config != nil {
+			if err = recoverBlockedMT5MicroSlices(tx, a, day, now.UnixMilli(), includedWall, hasIncluded); err != nil {
+				return err
+			}
+		}
 		due := historyScope(tx, a, day).Where("state NOT IN ('split','blocked','running') AND next_attempt_at_ms<=?", now.UnixMilli())
 		lookback := uint32(historyRecentWindowSeconds)
 		retryPriority := ""
@@ -181,12 +243,34 @@ func (s *Service) ClaimHistory(ctx context.Context, id string) (HistoryJob, erro
 		}
 		recentStart := day.CurrentWall - min(day.CurrentWall-day.Start, lookback)
 		const recent = "start_wall>=? AND start_wall<=? AND end_wall>?"
-		// Read the latest activity before replaying older split windows.
-		// Scheduled retries in a priority group still run in due-time order.
+		// Read the latest activity before replaying older split windows, and
+		// always schedule post-inclusion windows ahead of pre-inclusion windows.
 		priority := clause.Expr{
 			SQL: "CASE WHEN " + recent + " THEN 0 WHEN start_wall>=? THEN 1 WHEN checked_at_ms IS NULL THEN 2 ELSE 3 END, " +
 				retryPriority + "next_attempt_at_ms, CASE WHEN " + recent + " THEN -start_wall ELSE start_wall END, id",
 			Vars: []any{day.Start, day.CurrentWall, recentStart, day.Start, day.Start, day.CurrentWall, recentStart},
+		}
+		if hasIncluded {
+			priority = clause.Expr{
+				SQL: "CASE " +
+					"WHEN " + recent + " AND NOT (end_wall<=? AND state='failed') THEN 0 " +
+					"WHEN end_wall>? AND start_wall>=? THEN 1 " +
+					"WHEN end_wall>? AND checked_at_ms IS NULL THEN 2 " +
+					"WHEN end_wall>? THEN 3 " +
+					"WHEN end_wall<=? AND start_wall>=? AND state!='failed' THEN 4 " +
+					"WHEN end_wall<=? AND checked_at_ms IS NULL AND state!='failed' THEN 5 " +
+					"ELSE 6 END, " +
+					retryPriority + "next_attempt_at_ms, CASE WHEN " + recent + " THEN -start_wall ELSE start_wall END, id",
+				Vars: []any{
+					day.Start, day.CurrentWall, recentStart, includedWall,
+					includedWall, day.Start,
+					includedWall,
+					includedWall,
+					includedWall, day.Start,
+					includedWall,
+					day.Start, day.CurrentWall, recentStart,
+				},
+			}
 		}
 		found := due.
 			Order(clause.OrderBy{Expression: priority}).
@@ -219,18 +303,18 @@ func (s *Service) ClaimHistory(ctx context.Context, id string) (HistoryJob, erro
 	return job, err
 }
 
-func historyConfiguration(tx *gorm.DB, job HistoryJob) (storage.Account, bool, error) {
+func historyConfiguration(tx *gorm.DB, job HistoryJob) (storage.Account, storage.Server, bool, error) {
 	var current storage.Account
-	if err := tx.First(&current, "id=?", job.Account.ID).Error; err != nil {
-		return current, false, err
-	}
 	var server storage.Server
+	if err := tx.First(&current, "id=?", job.Account.ID).Error; err != nil {
+		return current, server, false, err
+	}
 	if err := tx.First(&server, "id=?", current.ServerID).Error; err != nil {
-		return current, false, err
+		return current, server, false, err
 	}
 	valid := current.ConfigVersion == job.Account.ConfigVersion && current.UnitRevision == job.Account.UnitRevision &&
 		server.ActiveTimeRulesetID != nil && *server.ActiveTimeRulesetID == job.Day.TimeRulesetID
-	return current, valid, nil
+	return current, server, valid, nil
 }
 
 func recoverHistory(tx *gorm.DB, now int64, reason string) error {
@@ -248,7 +332,7 @@ func recoverHistory(tx *gorm.DB, now int64, reason string) error {
 // History failures are independent of the live snapshot's retry budget.
 func (s *Service) FailHistory(ctx context.Context, job HistoryJob, failure Failure, split bool) error {
 	return s.Store.Write(ctx, storage.Low, func(tx *gorm.DB) error {
-		current, valid, err := historyConfiguration(tx, job)
+		current, server, valid, err := historyConfiguration(tx, job)
 		if err != nil {
 			return err
 		}
@@ -277,8 +361,24 @@ func (s *Service) FailHistory(ctx context.Context, job HistoryJob, failure Failu
 			updates = map[string]any{"state": "pending", "next_attempt_at_ms": next}
 		}
 		requestEnd := job.HistoryEndWall()
-		requestLength := requestEnd - job.Coverage.StartWall
-		if split && (requestLength > 2 || requestEnd == job.Coverage.EndWall) {
+		var requestLength uint32
+		if requestEnd > job.Coverage.StartWall {
+			requestLength = requestEnd - job.Coverage.StartWall
+		}
+		coverageWidth := job.Coverage.EndWall - job.Coverage.StartWall
+		timeoutFailure := failure.Code == "timeout"
+		canSplit := split && (requestLength > 2 || requestEnd == job.Coverage.EndWall)
+		microSliceTimeoutBackoff := false
+		if canSplit && timeoutFailure && (requestLength <= 2 || (job.MT5Config != nil && coverageWidth <= MT5HistoryTimeoutMinSplitSeconds)) {
+			// A timeout on a tiny/minimum window is a transient transport or server
+			// stall, not a permanent payload-size overflow. Keep it retryable with
+			// escalating backoff instead of bisecting down to 2s or marking blocked.
+			canSplit = false
+			microSliceTimeoutBackoff = true
+			next = now.Add(mt5MicroSliceRetryDelay(job.Coverage.FailureCount + 1)).UnixMilli()
+			updates["next_attempt_at_ms"] = next
+		}
+		if canSplit {
 			next = now.Add(time.Second).UnixMilli()
 			if requestLength <= 2 {
 				updates["state"] = "blocked"
@@ -303,6 +403,47 @@ func (s *Service) FailHistory(ctx context.Context, job HistoryJob, failure Failu
 		if !valid {
 			return nil
 		}
-		return tx.Model(&current).Updates(map[string]any{"next_history_sync_at_ms": next, "history_sync_paused": failure.Permanent && !split}).Error
+		includedWall, hasIncluded := accountIncludedWall(tx, server, current, job.Day)
+		preInclusion := hasIncluded && job.Coverage.EndWall <= includedWall
+		pauseHistory := failure.Permanent && !canSplit
+		if preInclusion && !accountWideHistoryPermanent(failure.Code) {
+			pauseHistory = false
+		}
+		accountNext := next
+		if !pauseHistory {
+			if preInclusion {
+				postScope := historyScope(tx, current, job.Day).
+					Where("state NOT IN ('split','blocked','running') AND end_wall>?", includedWall)
+				if job.MT5Config != nil {
+					postScope = postScope.Where("start_wall<?", job.Day.CurrentWall)
+				}
+				var earliest *int64
+				if err = postScope.Select("MIN(next_attempt_at_ms)").Scan(&earliest).Error; err != nil {
+					return err
+				}
+				if earliest != nil && *earliest < accountNext {
+					accountNext = max(now.Add(time.Second).UnixMilli(), *earliest)
+				}
+			}
+			if updates["state"] == "blocked" || microSliceTimeoutBackoff {
+				otherScope := historyScope(tx, current, job.Day).
+					Where("id<>? AND state NOT IN ('split','blocked','running')", job.Coverage.ID)
+				if job.MT5Config != nil {
+					otherScope = otherScope.Where("start_wall<?", job.Day.CurrentWall)
+				}
+				var earliest *int64
+				if err = otherScope.Select("MIN(next_attempt_at_ms)").Scan(&earliest).Error; err != nil {
+					return err
+				}
+				if earliest != nil && *earliest < accountNext {
+					floor := time.Second
+					if microSliceTimeoutBackoff {
+						floor = 5 * time.Second
+					}
+					accountNext = max(now.Add(floor).UnixMilli(), *earliest)
+				}
+			}
+		}
+		return tx.Model(&current).Updates(map[string]any{"next_history_sync_at_ms": accountNext, "history_sync_paused": pauseHistory}).Error
 	})
 }

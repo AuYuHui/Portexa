@@ -14,13 +14,21 @@ import (
 
 type analyticsPortfolio struct{ input analytics.Input }
 
-func newAnalyticsPortfolio(from, to int64) *analyticsPortfolio {
+func newAnalyticsPortfolio(from, to int64, memberCap int) *analyticsPortfolio {
 	count := int((to-from)/analytics.Minute) + 1
 	p := &analyticsPortfolio{input: analytics.Input{FromMS: from, ToMS: to, Currency: "USD", Label: "portfolio",
 		Samples: make([]analytics.Sample, count), Coverage: make([]bool, count-1), Events: []analytics.Event{}, LedgerReasons: []string{},
 		UnresolvedTimesByDay: map[string]int{}}}
+	var windowsBuf []analytics.ValuationWindow
+	if memberCap > 0 && count > 0 {
+		windowsBuf = make([]analytics.ValuationWindow, count*memberCap)
+	}
 	for i := range p.input.Samples {
 		p.input.Samples[i].TimeMS = from + int64(i)*analytics.Minute
+		if memberCap > 0 {
+			off := i * memberCap
+			p.input.Samples[i].Windows = windowsBuf[off : off : off+memberCap]
+		}
 	}
 	for i := range p.input.Coverage {
 		p.input.Coverage[i] = true
@@ -37,7 +45,24 @@ func (s *Service) addAnalyticsPortfolio(ctx context.Context, tx *gorm.DB, p *ana
 	input.Fingerprint += source.account.ID + ":" + source.input.Fingerprint + "|"
 	input.RawSamples += source.input.RawSamples
 	active := false
-	for i, sample := range source.input.Samples {
+	startIdx, endIdx := 0, len(source.input.Samples)
+	if a.IncludedAtMS != nil && *a.IncludedAtMS > input.FromMS {
+		startIdx = int((*a.IncludedAtMS - input.FromMS + analytics.Minute - 1) / analytics.Minute)
+	}
+	if a.RemovedAtMS != nil {
+		remEnd := int((*a.RemovedAtMS - input.FromMS + analytics.Minute - 1) / analytics.Minute)
+		if remEnd < endIdx {
+			endIdx = remEnd
+		}
+	}
+	if startIdx < 0 {
+		startIdx = 0
+	}
+	if endIdx > len(source.input.Samples) {
+		endIdx = len(source.input.Samples)
+	}
+	for i := startIdx; i < endIdx; i++ {
+		sample := source.input.Samples[i]
 		if !analyticsMember(a, sample.TimeMS) {
 			continue
 		}
@@ -58,22 +83,61 @@ func (s *Service) addAnalyticsPortfolio(ctx context.Context, tx *gorm.DB, p *ana
 		}
 		slot.AlignedToMS = max(slot.AlignedToMS, alignedTo)
 		slot.RestCarried = slot.RestCarried || sample.RestCarried
-		slot.Windows = append(slot.Windows, sample.Windows...)
+		if len(sample.Windows) > 0 {
+			slot.Windows = append(slot.Windows, sample.Windows...)
+		} else {
+			slot.Windows = append(slot.Windows, analytics.ValuationWindow{
+				AccountID: a.ID,
+				FromMS:    sample.ObservedFromMS,
+				ToMS:      sample.ObservedToMS,
+			})
+		}
 		slot.UnknownCadence = slot.UnknownCadence || sample.UnknownCadence
 		if slot.ObservedFromMS == 0 || sample.ObservedFromMS < slot.ObservedFromMS {
 			slot.ObservedFromMS = sample.ObservedFromMS
 		}
 		slot.ObservedToMS = max(slot.ObservedToMS, sample.ObservedToMS)
-		slot.Balance = slot.Balance.Add(sample.Balance)
-		slot.Credit = slot.Credit.Add(sample.Credit)
-		slot.Equity = slot.Equity.Add(sample.Equity)
-		slot.Floating = slot.Floating.Add(sample.Floating)
-		slot.Tolerance = slot.Tolerance.Add(sample.Tolerance)
+		if slot.Included == 1 {
+			slot.Balance = sample.Balance
+			slot.Credit = sample.Credit
+			slot.Equity = sample.Equity
+			slot.Floating = sample.Floating
+			slot.Tolerance = sample.Tolerance
+		} else {
+			slot.Balance = slot.Balance.Add(sample.Balance)
+			if !sample.Credit.IsZero() {
+				slot.Credit = slot.Credit.Add(sample.Credit)
+			}
+			slot.Equity = slot.Equity.Add(sample.Equity)
+			if !sample.Floating.IsZero() {
+				slot.Floating = slot.Floating.Add(sample.Floating)
+			}
+			slot.Tolerance = slot.Tolerance.Add(sample.Tolerance)
+		}
+		slot.MaxAgeMS = max(slot.MaxAgeMS, sample.MaxAgeMS)
 	}
-	for i := range input.Coverage {
-		from, to := input.FromMS+int64(i)*analytics.Minute, input.FromMS+int64(i+1)*analytics.Minute
-		if a.IncludedAtMS != nil && *a.IncludedAtMS < to && (a.RemovedAtMS == nil || *a.RemovedAtMS > from) {
-			input.Coverage[i] = input.Coverage[i] && source.input.Coverage[i]
+	covStart, covEnd := 0, len(input.Coverage)
+	if a.IncludedAtMS != nil {
+		if *a.IncludedAtMS > input.FromMS {
+			covStart = int((*a.IncludedAtMS - input.FromMS) / analytics.Minute)
+		}
+		if a.RemovedAtMS != nil {
+			remCov := int((*a.RemovedAtMS - input.FromMS + analytics.Minute - 1) / analytics.Minute)
+			if remCov < covEnd {
+				covEnd = remCov
+			}
+		}
+		if covStart < 0 {
+			covStart = 0
+		}
+		if covEnd > len(input.Coverage) {
+			covEnd = len(input.Coverage)
+		}
+		for i := covStart; i < covEnd; i++ {
+			from, to := input.FromMS+int64(i)*analytics.Minute, input.FromMS+int64(i+1)*analytics.Minute
+			if *a.IncludedAtMS < to && (a.RemovedAtMS == nil || *a.RemovedAtMS > from) {
+				input.Coverage[i] = input.Coverage[i] && source.input.Coverage[i]
+			}
 		}
 	}
 	if !active {
@@ -86,9 +150,11 @@ func (s *Service) addAnalyticsPortfolio(ctx context.Context, tx *gorm.DB, p *ana
 		}
 	}
 	input.UnresolvedTimes += source.input.UnresolvedTimes
-	for _, day := range analytics.CalendarDays(input.FromMS, input.ToMS) {
-		if *a.IncludedAtMS < day.ToMS && (a.RemovedAtMS == nil || *a.RemovedAtMS > day.FromMS) {
-			input.UnresolvedTimesByDay[day.Date] += source.input.UnresolvedTimesByDay[day.Date]
+	if source.input.UnresolvedTimes > 0 {
+		for _, day := range analytics.CalendarDays(input.FromMS, input.ToMS) {
+			if *a.IncludedAtMS < day.ToMS && (a.RemovedAtMS == nil || *a.RemovedAtMS > day.FromMS) {
+				input.UnresolvedTimesByDay[day.Date] += source.input.UnresolvedTimesByDay[day.Date]
+			}
 		}
 	}
 	for _, event := range source.input.Events {
@@ -115,8 +181,48 @@ func (s *Service) addAnalyticsPortfolio(ctx context.Context, tx *gorm.DB, p *ana
 				BalanceAmount: &balance, CreditAmount: &credit, FloatingCapital: first.FloatingNetProfit.Mul(*first.USDScale)})
 		}
 	}
-	if a.RemovedAtMS != nil && *a.RemovedAtMS >= input.FromMS && *a.RemovedAtMS < input.ToMS {
-		input.ScopedReasons = append(input.ScopedReasons, analytics.ScopedReason{FromMS: *a.RemovedAtMS, ToMS: *a.RemovedAtMS + 1, Reason: "membership_unresolved", Capital: true})
+	if a.RemovedAtMS != nil && *a.RemovedAtMS > input.FromMS && *a.RemovedAtMS <= input.ToMS {
+		var last storage.Snapshot
+		found := tx.WithContext(ctx).
+			Where("account_id=? AND observed_to_ms<=?", a.ID, *a.RemovedAtMS).
+			Order("observed_to_ms DESC, id DESC").
+			Limit(1).
+			Find(&last)
+		if found.Error != nil {
+			return found.Error
+		}
+		validExit := found.RowsAffected > 0 &&
+			last.USDScale != nil &&
+			last.UnitRevision == a.UnitRevision &&
+			(a.Currency == nil || last.NativeCurrency == *a.Currency) &&
+			(a.IncludedAtMS == nil || last.ObservedToMS >= *a.IncludedAtMS)
+		if !validExit {
+			reasonAt := *a.RemovedAtMS
+			if reasonAt >= input.ToMS {
+				reasonAt = input.ToMS - 1
+			}
+			input.ScopedReasons = append(input.ScopedReasons, analytics.ScopedReason{FromMS: reasonAt, ToMS: reasonAt + 1, Reason: "membership_unresolved", Capital: true})
+		} else {
+			balance := last.Balance.Mul(*last.USDScale).Neg()
+			credit := last.Credit.Mul(*last.USDScale).Neg()
+			floating := last.FloatingNetProfit.Mul(*last.USDScale).Neg()
+			amount := last.Equity.Sub(last.Credit).Mul(*last.USDScale).Neg()
+			eventTime := *a.RemovedAtMS
+			if eventTime%analytics.Minute == 0 {
+				eventTime--
+			}
+			input.Events = append(input.Events, analytics.Event{
+				TimeMS:          eventTime,
+				AccountID:       a.ID,
+				Kind:            "membership_out",
+				Amount:          amount,
+				SourceRunID:     last.SyncRunID,
+				BalanceAmount:   &balance,
+				CreditAmount:    &credit,
+				FloatingCapital: floating,
+			})
+			input.Fingerprint += fmt.Sprintf("membership-out:%s:%s:%d|", a.ID, last.ID, last.ObservedToMS)
+		}
 	}
 	return nil
 }
@@ -263,21 +369,41 @@ func (s *Service) finishAnalyticsPortfolio(ctx context.Context, tx *gorm.DB, p *
 	input.Events = events
 	amount := decimal.Zero
 	hasMembers := false
+	firstMemberIdx := -1
 	for i := range input.Samples {
 		point := &input.Samples[i]
-		amount = amount.Add(transit[i])
-		point.Balance = point.Balance.Add(amount)
-		point.Equity = point.Equity.Add(amount)
+		if !transit[i].IsZero() {
+			amount = amount.Add(transit[i])
+		}
+		if !amount.IsZero() {
+			point.Balance = point.Balance.Add(amount)
+			point.Equity = point.Equity.Add(amount)
+		}
+		skewLimit := max(analytics.MaxAge, point.MaxAgeMS)
 		if point.Expected == 0 {
 			point.Reason = "no_members"
 		} else if point.Expected != point.Included {
 			point.Reason = "missing_samples"
-		} else if point.AlignedToMS-point.AlignedFromMS > analytics.MaxAge {
+		} else if point.AlignedToMS-point.AlignedFromMS > skewLimit {
 			point.Reason = "sampling_skew"
 		}
 		if point.Expected > 0 {
+			if firstMemberIdx < 0 {
+				firstMemberIdx = i
+			}
 			hasMembers = true
 		}
+	}
+	if firstMemberIdx > 0 {
+		firstMemberMS := input.Samples[firstMemberIdx].TimeMS
+		filtered := input.Events[:0]
+		for _, event := range input.Events {
+			if event.Kind == "membership_in" && event.TimeMS <= firstMemberMS {
+				continue
+			}
+			filtered = append(filtered, event)
+		}
+		input.Events = filtered
 	}
 	if !hasMembers {
 		input.LedgerReasons = append(input.LedgerReasons, "no_members")

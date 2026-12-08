@@ -2,7 +2,10 @@ package accounts
 
 import (
 	"context"
+	"slices"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/shopspring/decimal"
@@ -12,6 +15,7 @@ import (
 
 type portfolioSlot struct {
 	alignedFromMS, alignedToMS int64
+	maxSkewMS                  int64
 	point                      TrendPoint
 	balance, equity, credit    decimal.Decimal
 	floating                   decimal.Decimal
@@ -33,7 +37,7 @@ func (s *Service) PortfolioTrend(ctx context.Context, input TrendRequest) (Trend
 		return view, &InputError{"组合走势仅支持USD"}
 	}
 	var accounts []storage.Account
-	if err = s.Store.Read.WithContext(ctx).Select("id,server_id,currency,usd_scale,unit_revision,unit_verified_at_ms,included_at_ms,removed_at_ms,created_at_ms").
+	if err = s.Store.Read.WithContext(ctx).Select("id,server_id,label,login,currency,usd_scale,unit_revision,unit_verified_at_ms,included_at_ms,removed_at_ms,created_at_ms").
 		Where("created_at_ms<? AND (removed_at_ms IS NULL OR removed_at_ms>=?)", input.ToMS, input.FromMS).
 		Order("id").Find(&accounts).Error; err != nil {
 		return view, err
@@ -92,8 +96,12 @@ func (s *Service) PortfolioTrend(ctx context.Context, input TrendRequest) (Trend
 			changed = true
 			boundaryIndex++
 		}
+		if len(p.MissingAccounts) > 0 {
+			p.MissingAccounts = uniqueSortedStrings(p.MissingAccounts)
+		}
 		valid := p.ExpectedAccounts > 0 && p.ExpectedAccounts == p.IncludedAccounts
-		if valid && slot.alignedToMS-slot.alignedFromMS > trendMaxAgeMS {
+		skewLimit := max(trendMaxAgeMS, slot.maxSkewMS)
+		if valid && slot.alignedToMS-slot.alignedFromMS > skewLimit {
 			p.Reason, valid = "sampling_skew", false
 		}
 		if valid {
@@ -123,6 +131,7 @@ func (s *Service) PortfolioTrend(ctx context.Context, input TrendRequest) (Trend
 
 func (s *Service) addPortfolioAccount(ctx context.Context, account storage.Account, input TrendRequest, slots []portfolioSlot, changes []storage.AccountUnitChange, view *TrendSeries) error {
 	index, changeIndex := 0, -1
+	missingLabel := trendAccountLabel(account)
 	var last *storage.Snapshot
 	var tail *storage.Snapshot
 	var source *analyticsSource
@@ -139,8 +148,13 @@ func (s *Service) addPortfolioAccount(ctx context.Context, account storage.Accou
 				continue
 			}
 			p.ExpectedAccounts++
-			if last == nil || (!bridge && p.TimeMS-last.ObservedToMS > trendMaxAgeMS) || last.ObservedToMS-last.ObservedFromMS > trendMaxAgeMS {
+			maxAge := trendMaxAgeMS
+			if last != nil {
+				maxAge = effectiveMaxAgeMS(*last)
+			}
+			if last == nil || (!bridge && p.TimeMS-last.ObservedToMS > maxAge) || last.ObservedToMS-last.ObservedFromMS > trendMaxAgeMS {
 				p.Reason = "missing_samples"
+				p.MissingAccounts = append(p.MissingAccounts, missingLabel)
 				continue
 			}
 			if last.USDScale == nil || last.NativeCurrency != "USD" && last.NativeCurrency != "USC" {
@@ -157,10 +171,12 @@ func (s *Service) addPortfolioAccount(ctx context.Context, account storage.Accou
 			p.ObservedToMS = max(p.ObservedToMS, last.ObservedToMS)
 			p.IncludedAccounts++
 			alignedFrom, alignedTo := last.ObservedFromMS, last.ObservedToMS
-			if p.TimeMS-last.ObservedToMS > trendMaxAgeMS {
+			if p.TimeMS-last.ObservedToMS > maxAge {
 				p.RestCarried = true
 				alignedFrom, alignedTo = p.TimeMS, p.TimeMS
 			}
+			slot.maxSkewMS = max(slot.maxSkewMS, maxAge)
+			view.MaxSampleAgeMS = max(view.MaxSampleAgeMS, maxAge)
 			if slot.alignedFromMS == 0 || alignedFrom < slot.alignedFromMS {
 				slot.alignedFromMS = alignedFrom
 			}
@@ -175,24 +191,28 @@ func (s *Service) addPortfolioAccount(ctx context.Context, account storage.Accou
 	padding := (marketrest.Interval + marketrest.Grace).Milliseconds()
 	err := s.visitPortfolioSnapshots(ctx, account.ID, max(0, input.FromMS-padding), min(input.ToMS+padding, s.Now().UnixMilli()+1), func(snapshot storage.Snapshot) error {
 		bridge := false
-		if last != nil && restPairPossible(*last, snapshot) {
-			var err error
-			if source == nil || snapshot.ObservedToMS >= sourceUntil {
-				_, end, _, boundsErr := snapshotRestBounds(s.Store.Read.WithContext(ctx), *last, time.UnixMilli(last.ObservedToMS))
-				if boundsErr != nil {
-					return boundsErr
+		if last != nil {
+			if restPairPossible(*last, snapshot) {
+				var err error
+				if source == nil || snapshot.ObservedToMS >= sourceUntil {
+					_, end, _, boundsErr := snapshotRestBounds(s.Store.Read.WithContext(ctx), *last, time.UnixMilli(last.ObservedToMS))
+					if boundsErr != nil {
+						return boundsErr
+					}
+					// Rest proofs only need the bracketing snapshots' window. Loading
+					// the full chart range needlessly decodes every weekday trade.
+					sourceUntil = min(end.UnixMilli(), input.ToMS+padding)
+					source, err = s.analyticsSource(ctx, account, AnalyticsRequest{FromMS: last.ObservedFromMS - 999, ToMS: sourceUntil, Unit: "USD"})
+					if err != nil {
+						return err
+					}
 				}
-				// Rest proofs only need the bracketing snapshots' window. Loading
-				// the full chart range needlessly decodes every weekday trade.
-				sourceUntil = min(end.UnixMilli(), input.ToMS+padding)
-				source, err = s.analyticsSource(ctx, account, AnalyticsRequest{FromMS: last.ObservedFromMS - 999, ToMS: sourceUntil, Unit: "USD"})
+				bridge, err = s.restBridge(ctx, source, *last, snapshot, "USD")
 				if err != nil {
 					return err
 				}
-			}
-			bridge, err = s.restBridge(ctx, source, *last, snapshot, "USD")
-			if err != nil {
-				return err
+			} else if shortStableBridge(*last, snapshot) {
+				bridge = true
 			}
 		}
 		fill(snapshot.ObservedToMS, bridge)
@@ -209,14 +229,32 @@ func (s *Service) addPortfolioAccount(ctx context.Context, account storage.Accou
 	at := min(input.ToMS, s.Now().UnixMilli())
 	if analyticsMember(account, at-1) {
 		limit := trendMaxAgeMS
-		if tail != nil && tail.RestVerified {
-			if _, _, closed, err := snapshotRestBounds(s.Store.Read.WithContext(ctx), *tail, time.UnixMilli(at)); err != nil {
-				return err
-			} else if closed {
-				limit = (marketrest.Interval + marketrest.Grace).Milliseconds()
+		if tail != nil {
+			limit = effectiveMaxAgeMS(*tail)
+			if tail.RestVerified {
+				if _, _, closed, err := snapshotRestBounds(s.Store.Read.WithContext(ctx), *tail, time.UnixMilli(at)); err != nil {
+					return err
+				} else if closed {
+					limit = max(limit, (marketrest.Interval + marketrest.Grace).Milliseconds())
+				}
 			}
 		}
 		view.Stale = view.Stale || tail == nil || at-tail.ObservedToMS > limit
 	}
 	return ctx.Err()
+}
+
+func trendAccountLabel(account storage.Account) string {
+	if label := strings.TrimSpace(account.Label); label != "" {
+		return label
+	}
+	if account.Login != 0 {
+		return strconv.FormatUint(account.Login, 10)
+	}
+	return account.ID
+}
+
+func uniqueSortedStrings(items []string) []string {
+	sort.Strings(items)
+	return slices.Compact(items)
 }

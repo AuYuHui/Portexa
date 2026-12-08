@@ -1,23 +1,21 @@
 <script setup lang="ts">
 import { localizeMessage } from "../i18n";
 import { useI18n } from "vue-i18n";
-import { computed, onMounted, ref } from "vue";
-import { useRoute } from "vue-router";
+import { computed, onMounted, ref, watch } from "vue";
+import { useRoute, useRouter } from "vue-router";
 import { useQuery } from "@tanstack/vue-query";
 import {
   Plus,
   Server as ServerIcon,
   ShieldCheck,
-  ArrowUpRight,
   KeyRound,
-  Lock,
-  Radio,
   Clock,
   CheckCircle2,
+  ArrowRight,
+  X,
 } from "@lucide/vue";
 import { api } from "../api";
-import type { Server, Endpoint } from "../types";
-import { date } from "../format";
+import type { Server, Endpoint, Overview } from "../types";
 import Modal from "../components/Modal.vue";
 import AccountForm from "../components/AccountForm.vue";
 import ServerForm from "../components/ServerForm.vue";
@@ -25,14 +23,50 @@ import ReviewForm from "../components/ReviewForm.vue";
 import PasswordForm from "../components/PasswordForm.vue";
 import ServerTimeForm from "../components/ServerTimeForm.vue";
 import CollectionSettings from "../components/CollectionSettings.vue";
+import SetupStepper from "../components/settings/SetupStepper.vue";
+import ServerEndpointPanel from "../components/settings/ServerEndpointPanel.vue";
+import SecurityStatusPanel from "../components/settings/SecurityStatusPanel.vue";
+import {
+  resolveSettingsTab,
+  type SettingsTab,
+} from "../components/settings/settingsHelpers";
+import {
+  applyAccountConnected,
+  applyEndpointVerified,
+  applyPreselectServerForAccount,
+  applyServerRegistered,
+  createInitialWizardState,
+  dismissWizardBanner,
+  type OpsWizardState,
+  type ServerRegistrationResult,
+} from "../components/settings/opsWizardHelpers";
 
 const { t } = useI18n();
 
 const route = useRoute();
+const router = useRouter();
+
+const activeTab = ref<SettingsTab>(resolveSettingsTab(route.query.tab));
+
+watch(
+  () => route.query.tab,
+  (tabQuery) => {
+    activeTab.value = resolveSettingsTab(tabQuery);
+  },
+);
+
+function selectTab(tab: SettingsTab) {
+  activeTab.value = tab;
+  if (route.query.tab !== tab) {
+    void router.replace({
+      query: { ...route.query, tab },
+    });
+  }
+}
 
 const {
   data: servers,
-  error,
+  error: serversError,
   isPending,
 } = useQuery({
   queryKey: ["servers"],
@@ -40,15 +74,43 @@ const {
   refetchInterval: 10_000,
 });
 
+const {
+  data: overview,
+  error: overviewError,
+} = useQuery({
+  queryKey: ["overview"],
+  queryFn: () => api<Overview>("/overview"),
+  refetchInterval: 10_000,
+});
+
+const error = computed(() => serversError.value || overviewError.value);
+const accounts = computed(() => overview.value?.accounts ?? []);
+
 const serverOpen = ref(false);
 const accountOpen = ref(false);
 const reviewOpen = ref(false);
 const passwordOpen = ref(false);
 const timeOpen = ref(false);
 const timeServer = ref<Server>();
-const currentTimeServer = computed(() => servers.value?.find((server) => server.id === timeServer.value?.id) || timeServer.value);
+const currentTimeServer = computed(
+  () =>
+    servers.value?.find((server) => server.id === timeServer.value?.id) ||
+    timeServer.value,
+);
 const editServer = ref<Server>();
 const reviewEndpoint = ref<Endpoint>();
+const wizard = ref<OpsWizardState>(createInitialWizardState());
+const existingServerIds = computed(() => (servers.value ?? []).map((s) => s.id));
+
+watch(accountOpen, (open) => {
+  if (!open) {
+    wizard.value = applyPreselectServerForAccount(
+      wizard.value,
+      undefined,
+      undefined,
+    );
+  }
+});
 
 function review(endpoint: Endpoint) {
   reviewEndpoint.value = endpoint;
@@ -64,13 +126,95 @@ function newServer() {
   editServer.value = undefined;
   serverOpen.value = true;
 }
+
+function openNewAccount() {
+  wizard.value = applyPreselectServerForAccount(
+    wizard.value,
+    undefined,
+    undefined,
+  );
+  accountOpen.value = true;
+}
+
+function connectAccountForServer(serverId: string, endpointId?: string) {
+  wizard.value = applyPreselectServerForAccount(
+    wizard.value,
+    serverId,
+    endpointId,
+  );
+  accountOpen.value = true;
+}
+
+function onServerSaved(result?: ServerRegistrationResult) {
+  serverOpen.value = false;
+  if (result) {
+    wizard.value = applyServerRegistered(wizard.value, result);
+  }
+}
+
+function onServerConnectAccount(result: ServerRegistrationResult) {
+  serverOpen.value = false;
+  wizard.value = applyPreselectServerForAccount(
+    applyServerRegistered(wizard.value, result),
+    result.serverId,
+  );
+  accountOpen.value = true;
+}
+
+function onServerReviewEndpoint(
+  endpoint: Endpoint,
+  result: ServerRegistrationResult,
+) {
+  serverOpen.value = false;
+  wizard.value = applyServerRegistered(wizard.value, result);
+  review(endpoint);
+}
+
+function onEndpointReviewed() {
+  const reviewed = reviewEndpoint.value;
+  reviewOpen.value = false;
+  if (!reviewed) return;
+  const owner = servers.value?.find((srv) =>
+    srv.endpoints.some((ep) => ep.id === reviewed.id),
+  );
+  if (owner) {
+    wizard.value = applyEndpointVerified(wizard.value, owner, reviewed.id);
+    return;
+  }
+  const banner = wizard.value.banner;
+  if (banner && banner.pendingEndpoint?.id === reviewed.id) {
+    wizard.value = applyEndpointVerified(
+      wizard.value,
+      {
+        id: banner.serverId,
+        protocol: banner.protocol,
+        broker_name: banner.brokerName,
+        server_name: banner.serverName,
+        endpoints: [reviewed],
+        time_zone: "",
+        time_zone_verified: false,
+        time_ruleset_id: "",
+      },
+      reviewed.id,
+    );
+  }
+}
+
+function onAccountSaved() {
+  const connectedServerId = wizard.value.preselectedServerId;
+  accountOpen.value = false;
+  wizard.value = applyAccountConnected(wizard.value, connectedServerId);
+}
+
 function editTime(server: Server) {
   timeServer.value = server;
   timeOpen.value = true;
 }
 
 onMounted(() => {
-  if (route.query.add === "account") accountOpen.value = true;
+  if (route.query.add === "account") {
+    openNewAccount();
+  }
 });
 </script>
 
@@ -78,16 +222,16 @@ onMounted(() => {
   <div class="page-content">
     <div class="page-title">
       <div>
-        <span class="eyebrow">CONNECTIONS & SECURITY</span>
-        <h1>{{ t('settings.connectionsSettings') }}<span class="title-dot">.</span></h1>
-        <p class="muted">{{ t('settings.findYourTradingServerConfirmTheConnectionAnd') }}</p>
+        <span class="eyebrow">CONNECTIONS &amp; SECURITY</span>
+        <h1>{{ t("settings.connectionsSettings") }}<span class="title-dot">.</span></h1>
+        <p class="muted">{{ t("settings.findYourTradingServerConfirmTheConnectionAnd") }}</p>
       </div>
       <div class="page-actions">
-        <button class="btn" @click="passwordOpen = true">
-          <KeyRound :size="16" />{{ t('settings.changePassword') }}
+        <button type="button" class="btn" @click="passwordOpen = true">
+          <KeyRound :size="16" />{{ t("settings.changePassword") }}
         </button>
-        <button class="btn btn-primary" @click="accountOpen = true">
-          <Plus :size="17" />{{ t('overview.connectAccount') }}
+        <button type="button" class="btn btn-primary" @click="openNewAccount">
+          <Plus :size="17" />{{ t("overview.connectAccount") }}
         </button>
       </div>
     </div>
@@ -96,199 +240,163 @@ onMounted(() => {
       {{ localizeMessage(error.message) }}
     </p>
 
-    <!-- 流程指示：轻量流线型步骤指引，告别笨重大字报 -->
-    <div class="setup-stepper">
-      <div class="step-node" :class="{ 'step-done': (servers?.length || 0) > 0 }">
-        <span class="step-num">01</span>
-        <div class="step-body">
-          <strong>{{ t('settings.findServer') }}</strong>
-          <small>{{ t('settings.searchByBrokerOrServerName') }}</small>
-        </div>
-      </div>
-      <div class="step-connector" />
-      <div
-        class="step-node"
-        :class="{
-          'step-done': servers?.some((s) =>
-            s.endpoints.some((e) => e.risk_accepted_at_ms),
-          ),
-        }"
+    <nav
+      class="settings-tabs"
+      role="tablist"
+      :aria-label="t('settingsOverhaul.tabsLabel')"
+    >
+      <button
+        type="button"
+        role="tab"
+        class="settings-tab-btn"
+        :class="{ active: activeTab === 'access' }"
+        :aria-selected="activeTab === 'access'"
+        data-settings-tab="access"
+        @click="selectTab('access')"
       >
-        <span class="step-num">02</span>
-        <div class="step-body">
-          <strong>{{ t('settings.confirmConnection') }}</strong>
-          <small>{{ t('settings.sourceRecordedAutomaticallyConfirmThisConnection') }}</small>
-        </div>
-      </div>
-      <div class="step-connector" />
-      <div class="step-node">
-        <span class="step-num">03</span>
-        <div class="step-body">
-          <strong>{{ t('settings.connectReadOnlyAccount') }}</strong>
-          <small>{{ t('settings.confirmTheUnitAndStartCollection') }}</small>
-        </div>
-      </div>
-    </div>
+        <ServerIcon :size="15" />
+        <span>{{ t("settingsOverhaul.tabAccess") }}</span>
+        <span class="settings-tab-count">{{ servers?.length ?? 0 }}</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="settings-tab-btn"
+        :class="{ active: activeTab === 'collection' }"
+        :aria-selected="activeTab === 'collection'"
+        data-settings-tab="collection"
+        @click="selectTab('collection')"
+      >
+        <Clock :size="15" />
+        <span>{{ t("settingsOverhaul.tabCollection") }}</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="settings-tab-btn"
+        :class="{ active: activeTab === 'security' }"
+        :aria-selected="activeTab === 'security'"
+        data-settings-tab="security"
+        @click="selectTab('security')"
+      >
+        <ShieldCheck :size="15" />
+        <span>{{ t("settingsOverhaul.tabSecurity") }}</span>
+      </button>
+    </nav>
 
-    <!-- 可信服务器列表与配置 -->
-    <section class="panel">
-      <div class="panel-heading">
-        <div>
-          <h2>
-            {{ t('settings.trustedServers') }}
-            <span class="count-pill">{{ servers?.length || 0 }}</span>
-          </h2>
-          <p class="muted small">{{ t('settings.credentialsAreSentOnlyToTheVerifiedEndpoint') }}</p>
-        </div>
-        <button class="btn" @click="newServer">
-          <Plus :size="16" />{{ t('settings.registerServer') }}
-        </button>
-      </div>
+    <!-- Tab 1: 服务器与账户接入 -->
+    <div v-if="activeTab === 'access'" role="tabpanel">
+      <SetupStepper :servers="servers" :accounts="accounts" />
 
-      <p v-if="isPending" class="empty-inline">{{ t('settings.loadingServers') }}</p>
-      <div v-else-if="!servers?.length" class="empty-server-box">
-        <ServerIcon :size="32" class="empty-icon" />
-        <p class="empty-title">{{ t('settings.noServerEndpointsRegisteredYet') }}</p>
-        <p class="muted small">
-          {{ t('settings.searchForABrokerOrServerToRetrieve') }}
-        </p>
-        <button class="btn btn-primary btn-inline" @click="newServer">
-          <Plus :size="15" />{{ t('settings.registerYourFirstServer') }}
-        </button>
-      </div>
-
-      <article v-for="server in servers" :key="server.id" class="server-card">
-        <div class="server-card-title">
-          <span class="icon-box subtle"><ServerIcon :size="21" /></span>
+      <div
+        v-if="wizard.banner"
+        class="wizard-next-banner"
+        :class="{ 'is-pending': !wizard.banner.hasVerifiedEndpoint }"
+        role="status"
+        data-wizard-next-banner
+      >
+        <div class="wizard-next-banner-main">
+          <CheckCircle2 v-if="wizard.banner.hasVerifiedEndpoint" :size="18" class="positive" />
+          <ShieldCheck v-else :size="18" class="warning-text" />
           <div>
-            <h3>{{ server.server_name }}</h3>
-            <p class="muted small">
-              {{ server.broker_name }} · {{ server.protocol.toUpperCase() }}
-              <template v-if="server.protocol === 'mt4'">
-              <span class="divider-dot">·</span>
-              {{ t('settings.serverTimeMode', {
-                zone: server.time_zone_verified ? server.time_zone : t('settings.calibratingTime'),
-                mode: server.time_mode === "automatic"
-                  ? t('settings.automaticDetection')
-                  : server.time_mode === "calibrated" ? t('settings.tradeTimeCalibration')
-                  : server.time_zone_verified ? t('settings.manualCorrection') : t('settings.automatic'),
-              }) }}
-              </template>
-              <template v-else> · {{ server.time_zone_verified ? server.time_zone : t("mt5.timeZoneNeeded") }}</template>
+            <strong>
+              {{
+                wizard.banner.hasVerifiedEndpoint
+                  ? t("settingsOverhaul.wizardBannerReadyTitle", {
+                      server: wizard.banner.serverName,
+                    })
+                  : t("settingsOverhaul.wizardBannerPendingTitle", {
+                      server: wizard.banner.serverName,
+                    })
+              }}
+            </strong>
+            <p>
+              {{
+                wizard.banner.hasVerifiedEndpoint
+                  ? t("settingsOverhaul.wizardBannerReadyDesc")
+                  : t("settingsOverhaul.wizardBannerPendingDesc")
+              }}
             </p>
           </div>
-          <div class="server-card-actions">
-            <button
-              v-if="typeof server.time_ruleset_id === 'string'"
-              class="btn btn-small"
-              :class="{ 'btn-highlight': !server.time_zone_verified }"
-              @click="editTime(server)"
-            >
-              <Clock :size="14" />
-              {{ t('settings.serverTime') }}
-              <span v-if="!server.time_zone_verified" class="badge-dot-warning" :title="t('account.timeZoneUnverified')" />
-            </button>
-            <button class="btn btn-small" @click="newRevision(server)">
-              {{ t('settings.addEndpoint') }}
-              <ArrowUpRight :size="14" />
-            </button>
-          </div>
         </div>
-        <details v-if="server.endpoints.length" class="server-endpoints">
-          <summary>
-            {{ t('settings.collectionPoints') }}
-            <span class="count-pill">{{ server.endpoints.length }}</span>
-          </summary>
-          <div v-for="endpoint in server.endpoints" :key="endpoint.id" class="endpoint-row">
-            <span class="revision">v{{ endpoint.revision }}</span>
-            <div class="endpoint-address">
-              <strong class="mono">{{ endpoint.ip_address }}:{{ endpoint.port }}</strong>
-              <small>{{
-                endpoint.state === "retired"
-                  ? t('settings.retiredCredentialsCanNoLongerBeSent')
-                  : endpoint.risk_accepted_at_ms
-                    ? t('settings.riskAccepted', { value1: date(endpoint.risk_accepted_at_ms) })
-                    : t('settings.independentVerificationAndAcceptanceOfRemainingRiskAre')
-              }}</small>
-            </div>
-            <span v-if="endpoint.state === 'reviewed' && endpoint.risk_accepted_at_ms" class="badge badge-good">
-              <ShieldCheck :size="13" />{{ t('settings.verified') }}
-            </span>
-            <button v-else-if="endpoint.state !== 'retired'" class="btn btn-small" @click="review(endpoint)">
-              {{ t('settings.verifyEndpoint') }}
-            </button>
-            <span v-else class="badge badge-neutral">{{ t('settings.retired') }}</span>
-          </div>
-        </details>
-      </article>
-    </section>
-
-    <CollectionSettings />
-
-    <!-- 系统与凭据安全：结构清晰，密码修改通过独立 dialog 触发 -->
-    <section class="panel security-section">
-      <div class="panel-heading">
-        <div>
-          <h2>{{ t('settings.systemCredentialSecurity') }}</h2>
-          <p class="muted small">{{ t('settings.manageTheInstancePasswordAndProtectionOfPrivate') }}</p>
+        <div class="wizard-next-banner-actions">
+          <button
+            v-if="wizard.banner.hasVerifiedEndpoint"
+            type="button"
+            class="btn btn-small btn-primary"
+            data-wizard-banner-connect
+            @click="
+              connectAccountForServer(
+                wizard.banner.serverId,
+                wizard.preselectedEndpointId,
+              )
+            "
+          >
+            {{ t("settingsOverhaul.wizardNextConnectAccount") }}
+            <ArrowRight :size="14" />
+          </button>
+          <button
+            v-else-if="wizard.banner.pendingEndpoint"
+            type="button"
+            class="btn btn-small btn-primary"
+            data-wizard-banner-review
+            @click="review(wizard.banner.pendingEndpoint)"
+          >
+            <ShieldCheck :size="14" />
+            {{ t("settingsOverhaul.wizardNextReviewEndpoint") }}
+          </button>
+          <button
+            type="button"
+            class="icon-button"
+            :aria-label="t('settingsOverhaul.wizardDismiss')"
+            @click="wizard = dismissWizardBanner(wizard)"
+          >
+            <X :size="16" />
+          </button>
         </div>
       </div>
 
-      <div class="security-grid">
-        <!-- 密码管理卡片 -->
-        <div class="security-card password-card">
-          <div class="security-card-header">
-            <span class="icon-box subtle"><KeyRound :size="20" /></span>
-            <div>
-              <h3>{{ t('settings.systemLoginPassword') }}</h3>
-              <p class="muted small">{{ t('settings.protectAdministratorAccessAndSessionValidity') }}</p>
-            </div>
-          </div>
-          <p class="card-desc">
-            {{ t('settings.theSystemPasswordMustContainAtLeastCharacters') }}
-          </p>
-          <div class="security-card-footer">
-            <span class="badge badge-good">
-              <CheckCircle2 :size="13" />{{ t('settings.protected') }}
-            </span>
-            <button class="btn btn-small" @click="passwordOpen = true">
-              <KeyRound :size="14" />{{ t('settings.changePassword') }}
-            </button>
-          </div>
-        </div>
+      <ServerEndpointPanel
+        :servers="servers"
+        :accounts="accounts"
+        :is-pending="isPending"
+        @new-server="newServer"
+        @new-account="openNewAccount"
+        @connect-account="(srv) => connectAccountForServer(srv.id)"
+        @add-endpoint="newRevision"
+        @edit-time="editTime"
+        @review-endpoint="review"
+      />
+    </div>
 
-        <!-- 安全特性清单：取代原本的说教大字报 -->
-        <div class="security-card features-card">
-          <div class="feature-item">
-            <div class="feature-icon"><Lock :size="16" /></div>
-            <div>
-              <strong>{{ t('settings.separatelyEncryptedInvestorCredentials') }}</strong>
-              <p>{{ t('settings.credentialsAreEncryptedWithADedicatedKeyDatabase') }}</p>
-            </div>
-          </div>
-          <div class="feature-item">
-            <div class="feature-icon"><Radio :size="16" /></div>
-            <div>
-              <strong>{{ t('settings.endpointFailover') }}</strong>
-              <p>{{ t('settings.endpointFailoverHelp') }}</p>
-            </div>
-          </div>
-          <div class="feature-item">
-            <div class="feature-icon"><Clock :size="16" /></div>
-            <div>
-              <strong>{{ t('settings.originalWallClockTimesPreserved') }}</strong>
-              <p>{{ t('settings.orderTimesFromServersWithUnknownTimeZones') }}</p>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
+    <!-- Tab 2: 采集与休市策略 -->
+    <div v-else-if="activeTab === 'collection'" role="tabpanel">
+      <CollectionSettings />
+    </div>
 
-    <Modal v-model:open="timeOpen" :title="t('settings.serverTime')" :description="t('settings.automaticDetectionIsPreferredForDailyProfitAnd')">
-      <ServerTimeForm v-if="currentTimeServer" :server="currentTimeServer" @saved="timeOpen = false" @cancel="timeOpen = false" />
+    <!-- Tab 3: 安全与系统状态 -->
+    <div v-else role="tabpanel">
+      <SecurityStatusPanel
+        :overview="overview"
+        :servers="servers"
+        @change-password="passwordOpen = true"
+        @navigate-access="selectTab('access')"
+      />
+    </div>
+
+    <Modal
+      v-model:open="timeOpen"
+      :title="t('settings.serverTime')"
+      :description="t('settings.automaticDetectionIsPreferredForDailyProfitAnd')"
+    >
+      <ServerTimeForm
+        v-if="currentTimeServer"
+        :server="currentTimeServer"
+        @saved="timeOpen = false"
+        @cancel="timeOpen = false"
+      />
     </Modal>
 
-    <!-- 独立弹窗：修改密码 -->
     <Modal
       v-model:open="passwordOpen"
       :title="t('settings.changeSystemLoginPassword')"
@@ -300,7 +408,6 @@ onMounted(() => {
       />
     </Modal>
 
-    <!-- 弹窗：登记服务器 -->
     <Modal
       v-model:open="serverOpen"
       :title="editServer ? t('settings.addEndpoint') : t('settings.registerMtServer')"
@@ -308,12 +415,14 @@ onMounted(() => {
     >
       <ServerForm
         :server="editServer"
-        @saved="serverOpen = false"
+        :existing-server-ids="existingServerIds"
+        @saved="onServerSaved"
+        @connect-account="onServerConnectAccount"
+        @review-endpoint="onServerReviewEndpoint"
         @cancel="serverOpen = false"
       />
     </Modal>
 
-    <!-- 弹窗：核验接入点 -->
     <Modal
       v-model:open="reviewOpen"
       :title="t('settings.verifyFixedEndpoint')"
@@ -322,19 +431,20 @@ onMounted(() => {
       <ReviewForm
         v-if="reviewEndpoint"
         :endpoint="reviewEndpoint"
-        @saved="reviewOpen = false"
+        @saved="onEndpointReviewed"
         @cancel="reviewOpen = false"
       />
     </Modal>
 
-    <!-- 弹窗：接入账户 -->
     <Modal
       v-model:open="accountOpen"
       :title="t('settings.connectReadOnlyAccount')"
       :description="t('settings.theSameLoginNumberCanExistOnDifferent')"
     >
       <AccountForm
-        @saved="accountOpen = false"
+        :initial-server-id="wizard.preselectedServerId"
+        :initial-endpoint-id="wizard.preselectedEndpointId"
+        @saved="onAccountSaved"
         @cancel="accountOpen = false"
       />
     </Modal>

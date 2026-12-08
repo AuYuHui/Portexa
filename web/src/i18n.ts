@@ -6,6 +6,10 @@ import positionsZH from "./locales/live-positions.zh-CN.json";
 import positionsEN from "./locales/live-positions.en.json";
 import historyZH from "./locales/order-history.zh-CN.json";
 import historyEN from "./locales/order-history.en.json";
+import metricsZH from "./locales/metrics-display.zh-CN.json";
+import metricsEN from "./locales/metrics-display.en.json";
+import settingsOverhaulZH from "./locales/settings-overhaul.zh-CN.json";
+import settingsOverhaulEN from "./locales/settings-overhaul.en.json";
 
 export type Locale = "zh-CN" | "en";
 const preferenceKey = "portexa.locale";
@@ -29,8 +33,8 @@ export const i18n = createI18n({
   locale: initialLocale(),
   fallbackLocale: "zh-CN",
   messages: {
-    "zh-CN": { ...zhCN, ...positionsZH, ...historyZH },
-    en: { ...en, ...positionsEN, ...historyEN },
+    "zh-CN": { ...zhCN, ...positionsZH, ...historyZH, ...metricsZH, ...settingsOverhaulZH },
+    en: { ...en, ...positionsEN, ...historyEN, ...metricsEN, ...settingsOverhaulEN },
   },
 });
 export const t = i18n.global.t;

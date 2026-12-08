@@ -13,6 +13,7 @@ import (
 const TrendMaxRange = 90 * 24 * time.Hour
 const trendAlignmentMS int64 = 60_000
 const trendMaxAgeMS int64 = 90_000
+const trendShortBridgeMaxGapMS int64 = 5 * 60_000
 
 type TrendRequest struct {
 	FromMS int64
@@ -37,6 +38,7 @@ type TrendPoint struct {
 	IncludedAccounts  int              `json:"included_accounts"`
 	CadenceKnown      bool             `json:"cadence_known"`
 	RestCarried       bool             `json:"rest_carried"`
+	MissingAccounts   []string         `json:"missing_accounts,omitempty"`
 	index             int
 }
 
@@ -106,9 +108,14 @@ func (s *Service) AccountTrend(ctx context.Context, id string, input TrendReques
 	currencies := map[string]bool{}
 	err = s.visitTrendSnapshots(ctx, id, input.FromMS, input.ToMS, func(snapshot storage.Snapshot) error {
 		p := snapshotTrendPoint(snapshot, input.Unit)
-		if previous == nil || !continuousSnapshots(*previous, snapshot) {
+		if previous == nil {
 			segment++
-			if previous != nil {
+		} else if !continuousSnapshots(*previous, snapshot) {
+			if shortStableBridge(*previous, snapshot) {
+				p.RestCarried = true
+				view.RestCarriedPoints++
+			} else {
+				segment++
 				view.BreakCount++
 			}
 		}
@@ -182,4 +189,51 @@ func continuousSnapshots(a, b storage.Snapshot) bool {
 	}
 	threshold := max(180_000, 3*int64(max(*a.CollectionIntervalSeconds, *b.CollectionIntervalSeconds))*1000)
 	return b.ObservedToMS-a.ObservedToMS <= threshold
+}
+
+// effectiveMaxAgeMS scales the allowed sample age with regular collection
+// intervals so brief retries and 120s/300s cadences do not create false gaps.
+// Market-rest reduced snapshots keep the base 90s threshold so extended rest
+// intervals must still pass explicit restBridge ledger verification.
+func effectiveMaxAgeMS(snapshot storage.Snapshot) int64 {
+	if snapshot.RestVerified || snapshot.CollectionIntervalSeconds == nil || *snapshot.CollectionIntervalSeconds <= 0 {
+		return trendMaxAgeMS
+	}
+	return max(trendMaxAgeMS, int64(*snapshot.CollectionIntervalSeconds)*1000+trendMaxAgeMS)
+}
+
+func shortStableBridge(a, b storage.Snapshot) bool {
+	if a.RestVerified || b.RestVerified {
+		return false
+	}
+	if a.CollectionIntervalSeconds == nil || b.CollectionIntervalSeconds == nil {
+		return false
+	}
+	if a.AccountID != b.AccountID || a.UnitRevision != b.UnitRevision || a.NativeCurrency != b.NativeCurrency {
+		return false
+	}
+	if b.ObservedFromMS < a.ObservedToMS || b.ObservedToMS <= a.ObservedToMS {
+		return false
+	}
+	if a.ObservedToMS-a.ObservedFromMS > trendMaxAgeMS || b.ObservedToMS-b.ObservedFromMS > trendMaxAgeMS {
+		return false
+	}
+	gap := b.ObservedToMS - a.ObservedToMS
+	if gap <= effectiveMaxAgeMS(a) || gap > trendShortBridgeMaxGapMS {
+		return false
+	}
+	if !equalDecimalPtr(a.USDScale, b.USDScale) {
+		return false
+	}
+	return a.Balance.Equal(b.Balance) &&
+		a.Credit.Equal(b.Credit) &&
+		a.Equity.Equal(b.Equity) &&
+		a.FloatingNetProfit.Equal(b.FloatingNetProfit)
+}
+
+func equalDecimalPtr(a, b *decimal.Decimal) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Equal(*b)
 }

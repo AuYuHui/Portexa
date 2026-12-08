@@ -188,7 +188,11 @@ func connectAndSync(
 	}
 
 	target := net.JoinHostPort(cfg.IPAddress, strconv.Itoa(cfg.Port))
-	d := net.Dialer{Timeout: 15 * time.Second}
+	dialTimeout := options.DialTimeout
+	if dialTimeout <= 0 {
+		dialTimeout = 15 * time.Second
+	}
+	d := net.Dialer{Timeout: dialTimeout}
 	started := time.Now()
 	conn, err := d.DialContext(ctx, "tcp", target)
 	if err != nil {

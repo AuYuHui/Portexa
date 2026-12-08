@@ -42,6 +42,7 @@ export interface Account {
   sync_enabled: boolean;
   next_sync_at_ms: number;
   sync_state: string;
+  open_positions_count?: number;
   snapshot: Snapshot | null;
   last_run: Run | null;
   stale: boolean;
@@ -171,6 +172,13 @@ export interface Overview {
     wal_warning: boolean;
   };
 }
+export type EndpointHealthStatus =
+  | "healthy"
+  | "degraded"
+  | "circuit_open"
+  | "retired"
+  | "untested";
+
 export interface Endpoint {
   id: string;
   revision: number;
@@ -180,6 +188,27 @@ export interface Endpoint {
   evidence_ref: string | null;
   reviewed_at_ms: number | null;
   risk_accepted_at_ms: number | null;
+  health_status?: EndpointHealthStatus;
+  last_latency_ms?: number | null;
+  consecutive_failures?: number;
+  last_error_code?: string | null;
+  last_error?: string | null;
+  last_success_at_ms?: number | null;
+  last_failure_at_ms?: number | null;
+  circuit_open_until_ms?: number | null;
+  bound_accounts_count?: number;
+}
+export interface EndpointProbeResult {
+  endpoint_id: string;
+  server_id: string;
+  protocol: "mt4" | "mt5" | string;
+  server_name: string;
+  ok: boolean;
+  latency_ms: number;
+  error_code: string | null;
+  error: string | null;
+  probed_at_ms: number;
+  endpoint?: Endpoint;
 }
 export interface Server {
   id: string;
@@ -187,6 +216,8 @@ export interface Server {
   broker_name: string;
   server_name: string;
   endpoints: Endpoint[];
+  healthy_endpoints_count?: number;
+  active_endpoints_count?: number;
   time_zone: string;
   time_zone_verified: boolean;
   time_ruleset_id: string;
@@ -327,5 +358,42 @@ export interface StrategyView {
   metrics: StrategyMetrics;
   active_grid: ActiveGrid;
   grid_history: GridHistory;
+}
+
+export interface SystemStorageStatus {
+  sqlite_size_bytes: number;
+  wal_size_bytes: number;
+  journal_mode: string;
+  backup_count: number;
+  latest_backup_at_ms: number | null;
+}
+
+export interface SystemStreamStatus {
+  active_sessions_count: number;
+  connected_accounts_count: number;
+  enabled_accounts_count: number;
+}
+
+export interface OpenCircuitSummary {
+  server_id: string;
+  server_name: string;
+  endpoint_id: string;
+  protocol: "mt4" | "mt5" | string;
+  consecutive_failures: number;
+  circuit_open_until_ms: number | null;
+  last_error_code: string | null;
+}
+
+export interface SystemEndpointStatus {
+  open_circuits_count: number;
+  degraded_endpoints_count: number;
+  open_circuits: OpenCircuitSummary[];
+}
+
+export interface SystemStatus {
+  storage: SystemStorageStatus;
+  streams: SystemStreamStatus;
+  endpoints: SystemEndpointStatus;
+  collected_at_ms: number;
 }
 

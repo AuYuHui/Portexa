@@ -16,6 +16,7 @@ import (
 const (
 	defaultSnapshotTimeout   = 20 * time.Second
 	defaultHistoryTimeout    = 40 * time.Second
+	defaultDialTimeout       = 3500 * time.Millisecond
 	defaultStorageFatalLimit = 5
 	liveScheduleTick         = 200 * time.Millisecond
 )
@@ -25,6 +26,7 @@ type Fetcher func(context.Context, mt4.Config, mt4.Options) (mt4.Result, error)
 type Options struct {
 	Interval                time.Duration // Optional process override; zero uses persisted collection settings.
 	Timeout                 time.Duration
+	DialTimeout             time.Duration // Independent TCP dial timeout for fast dead-endpoint failover (default 3.5s).
 	HistoryTimeout          time.Duration // Independent timeout budget for history/daily/clock tasks (default 40s).
 	LiveInterval            time.Duration // High-frequency live watch cadence when subscribers are active (default 2.5s).
 	HedgeDelay              time.Duration // Delay before launching a hedged request to the next healthy endpoint (default 2.5s).
@@ -69,6 +71,7 @@ type Engine struct {
 	netErrClassifier   func(error) string
 	interval           time.Duration
 	timeout            time.Duration
+	dialTimeout        time.Duration
 	historyTimeout     time.Duration
 	liveInterval       time.Duration
 	hedgeDelay         time.Duration
@@ -124,6 +127,10 @@ func New(service *accounts.Service, fetch Fetcher, options Options) *Engine {
 	if options.Timeout <= 0 {
 		options.Timeout = defaultSnapshotTimeout
 	}
+	dialTimeout := options.DialTimeout
+	if dialTimeout <= 0 {
+		dialTimeout = defaultDialTimeout
+	}
 	historyTimeout := options.HistoryTimeout
 	if historyTimeout <= 0 {
 		if explicitTimeout && options.Timeout < defaultSnapshotTimeout {
@@ -175,6 +182,9 @@ func New(service *accounts.Service, fetch Fetcher, options Options) *Engine {
 		Cooldowns:        options.CircuitCooldowns,
 		Now:              options.HealthNow,
 	})
+	if service != nil {
+		service.SetEndpointHealthStore(health)
+	}
 	openMT4 := options.OpenMT4Session
 	if openMT4 == nil && !customMT4Fetch {
 		openMT4 = func(ctx context.Context, cfg mt4.Config, opts mt4.SessionOptions) (MT4StreamSession, error) {
@@ -201,6 +211,7 @@ func New(service *accounts.Service, fetch Fetcher, options Options) *Engine {
 		netErrClassifier:  options.NetErrorClassifier,
 		interval:          options.Interval,
 		timeout:           options.Timeout,
+		dialTimeout:       dialTimeout,
 		historyTimeout:    historyTimeout,
 		liveInterval:      liveInterval,
 		hedgeDelay:        hedgeDelay,
@@ -524,6 +535,9 @@ func (e *Engine) callMT4Fetch(ctx context.Context, account storage.Account, ep e
 	if opts.TableCache == nil {
 		opts.TableCache = cache
 	}
+	if opts.DialTimeout <= 0 {
+		opts.DialTimeout = e.dialTimeout
+	}
 	origOnPhase := opts.OnPhase
 	opts.OnPhase = func(ev mt4.PhaseEvent) {
 		if origOnPhase != nil {
@@ -566,7 +580,8 @@ func (e *Engine) callMT4Fetch(ctx context.Context, account storage.Account, ep e
 func (e *Engine) callMT5Fetch(ctx context.Context, account storage.Account, ep endpointAttempt) (mt5.Result, error) {
 	cache := e.caches.MT5(account.ServerID, ep.ID)
 	snapOpts := mt5.SnapshotOptions{
-		Cache: cache,
+		Cache:       cache,
+		DialTimeout: e.dialTimeout,
 		OnPhase: func(ev mt5.SnapshotPhaseEvent) {
 			if ep.telemetry != nil {
 				ep.telemetry.recordMT5SnapshotPhase(ev)

@@ -23,6 +23,7 @@ import {
   failureLabel,
   positive,
   marginLevel,
+  isFullyHedged,
 } from "../format";
 import type { Detail, Snapshot } from "../types";
 import { useLivePositionsStream } from "../composables/useLivePositionsStream";
@@ -169,6 +170,10 @@ const openPositions = computed(() => {
   }
   return data.value?.positions.filter((p) => p.command <= 1) || [];
 });
+const hasOpenPositions = computed(() => openPositions.value.length > 0);
+const hedgedZeroMargin = computed(() =>
+  isFullyHedged(current.value, hasOpenPositions.value),
+);
 const pendingPositions = computed(
   () => data.value?.positions.filter((p) => p.command >= 2) || [],
 );
@@ -381,16 +386,32 @@ async function deleteAccount() {
           <p class="metric-note">{{ t('account.openBuySellPositionsIncludingReportedFees') }}</p>
         </article>
         <article class="summary-card">
-          <div class="card-label" :title="t('account.accountEquityUsedMargin')">
+          <div
+            class="card-label"
+            :title="
+              hedgedZeroMargin
+                ? t('marginDisplay.fullyHedgedTooltip')
+                : t('account.accountEquityUsedMargin')
+            "
+          >
             {{ t('account.marginLevel') }}
           </div>
-          <div class="metric-value num">
-            {{ marginLevel(current) }}
+          <div
+            class="metric-value num"
+            :title="
+              hedgedZeroMargin
+                ? t('marginDisplay.fullyHedgedTooltip')
+                : undefined
+            "
+          >
+            {{ marginLevel(current, hasOpenPositions) }}
           </div>
           <p class="metric-note">
             {{
               current?.margin_available
-                ? t('account.usedMargin', { value1: money(current.margin), value2: current.native_currency })
+                ? hedgedZeroMargin
+                  ? t('marginDisplay.usedMarginHedged', { value1: money(current.margin), value2: current.native_currency })
+                  : t('account.usedMargin', { value1: money(current.margin), value2: current.native_currency })
                 : t('account.marginDataUnavailable')
             }}
             <span v-if="current?.leverage"> · {{ t('account.leverage', { value: current.leverage }) }}</span>

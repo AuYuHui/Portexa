@@ -127,7 +127,7 @@ func (s *Service) PublishHistory(ctx context.Context, job HistoryJob, orders []s
 		return err
 	}
 	return s.Store.Write(ctx, storage.Low, func(tx *gorm.DB) error {
-		current, valid, err := historyConfiguration(tx, job)
+		current, server, valid, err := historyConfiguration(tx, job)
 		if err != nil {
 			return err
 		}
@@ -157,8 +157,12 @@ func (s *Service) PublishHistory(ctx context.Context, job HistoryJob, orders []s
 			if _, end, closed, err := snapshotRestBounds(tx, snapshot, time.UnixMilli(finished)); err != nil {
 				return err
 			} else if closed && snapshot.RestVerified {
+				activityFloor := job.Day.Start
+				if includedWall, ok := accountIncludedWall(tx, server, current, job.Day); ok && includedWall > activityFloor {
+					activityFloor = includedWall
+				}
 				for _, order := range changed {
-					if order.EventTimeWall >= job.Day.Start {
+					if order.EventTimeWall >= activityFloor {
 						updates := map[string]any{"rest_blocked_until_ms": end.UnixMilli()}
 						if current.FailureCount == 0 {
 							updates["next_sync_at_ms"] = min(current.NextSyncAtMS, finished)

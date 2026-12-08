@@ -99,3 +99,47 @@ func TestInvalidHistoryRejectedBeforeDial(t *testing.T) {
 		t.Fatal("invalid history was not rejected before network setup")
 	}
 }
+
+func TestDialTimeoutDoesNotShrinkReadDeadline(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	peerDone := make(chan struct{})
+	go func() {
+		defer close(peerDone)
+		conn, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+		_, _ = io.CopyN(io.Discard, conn, 28)
+		// Sleep longer than DialTimeout (50ms) to verify post-connect reads keep the session/ctx deadline.
+		time.Sleep(120 * time.Millisecond)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	started := time.Now()
+	_, err = mt4.Fetch(ctx, mt4.Config{
+		Address:      listener.Addr().String(),
+		Server:       support.Server,
+		Login:        support.Login,
+		Password:     support.Password,
+		PasswordType: mt4.InvestorPassword,
+	}, mt4.Options{DialTimeout: 50 * time.Millisecond})
+	<-peerDone
+
+	var failure *mt4.Error
+	if !errors.As(err, &failure) {
+		t.Fatalf("expected *mt4.Error, got %v", err)
+	}
+	if failure.Code == mt4.Timeout {
+		t.Fatalf("DialTimeout leaked into post-connect read (elapsed=%v, err=%v)", time.Since(started), err)
+	}
+	if time.Since(started) < 100*time.Millisecond {
+		t.Fatalf("expected read to wait for peer close after ~120ms, returned in %v (%v)", time.Since(started), err)
+	}
+}

@@ -42,7 +42,10 @@ type HistoryOptions struct {
 	// SetupTimeout covers TCP, authentication and account synchronization.
 	// A zero value uses the caller's deadline for the entire request.
 	SetupTimeout time.Duration
-	OnPhase      func(HistoryPhase, time.Duration, error)
+	// DialTimeout optionally bounds only TCP dial establishment.
+	// When <= 0, the default dial timeout is used.
+	DialTimeout time.Duration
+	OnPhase     func(HistoryPhase, time.Duration, error)
 	// OnPhaseEvent optionally receives structured redacted phase telemetry
 	// including payload bytes, deal count, and fine-grained error diagnostics.
 	OnPhaseEvent func(HistoryPhaseEvent)
@@ -103,7 +106,11 @@ func FetchHistoryWithOptions(ctx context.Context, cfg Config, window HistoryRang
 		defer cancel()
 	}
 	target := net.JoinHostPort(cfg.IPAddress, strconv.Itoa(cfg.Port))
-	d := net.Dialer{Timeout: 20 * time.Second}
+	dialTimeout := options.DialTimeout
+	if dialTimeout <= 0 {
+		dialTimeout = 20 * time.Second
+	}
+	d := net.Dialer{Timeout: dialTimeout}
 	started := time.Now()
 	conn, err := d.DialContext(setupCtx, "tcp", target)
 	if err != nil {

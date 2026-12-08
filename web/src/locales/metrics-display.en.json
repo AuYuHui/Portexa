@@ -1,0 +1,28 @@
+{
+  "marginDisplay": {
+    "fullyHedged": "Fully hedged",
+    "usedMarginHedged": "Used {value1} {value2} (hedged zero margin)",
+    "fullyHedgedTooltip": "Open positions are fully hedged with zero required margin under broker rules, so a margin-level percentage is not defined."
+  },
+  "trendGap": {
+    "missingAccounts": "Missing: {accounts}",
+    "listSeparator": ", "
+  },
+  "analyticsStatus": {
+    "alignedStartReady": "Verified from first sample",
+    "partialVerifiedBanner": "Partial gaps · verified segments available",
+    "partialVerifiedShort": "Partially verified",
+    "verifiedSegmentsEstimate": "Estimated from verified segments",
+    "confirmedFromFirst": "Verified from first sample",
+    "sampleEstimateFromFirst": "Estimated from first sample",
+    "alignedStartNotice": "Requested start precedes the first valid sample; statistics start at {time}.",
+    "effectiveWindow": "Effective analysis window",
+    "historyIntervalCoverage": "History covers {covered} / {total} minute intervals.",
+    "historyPartialCoverage": "Partial ({covered} / {total} minute intervals)",
+    "verifiedSegments": "Verified segments",
+    "verifiedCoverageBrief": "Verified {covered} / {total} min ({segments} segments)",
+    "verifiedSummaryNotice": "Partial figures reflect only the {covered} / {total} verified minutes ({segments} segments) and exclude gaps.",
+    "verifiedBreakdownTag": "(includes verified-segment reference)",
+    "verifiedSegmentWindow": "Verified segments span {from} — {to} ({covered} / {total} min across {segments} segments)."
+  }
+}

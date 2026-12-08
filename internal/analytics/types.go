@@ -4,10 +4,21 @@ package analytics
 
 import "github.com/shopspring/decimal"
 
-const Version = "analytics-v8-realized-calendar"
+const Version = "analytics-v9-partial-segments"
 const Minute int64 = 60_000
 const MaxAge int64 = 90_000
 const MaxRange int64 = 90 * 24 * 60 * Minute
+
+// EffectiveMaxAgeMS returns the freshness grace window for a snapshot's
+// collection interval: max(90s, interval + 90s), defaulting to 90s when unknown.
+func EffectiveMaxAgeMS(intervalSeconds *int) int64 {
+	if intervalSeconds != nil && *intervalSeconds > 0 {
+		if age := int64(*intervalSeconds)*1000 + MaxAge; age > MaxAge {
+			return age
+		}
+	}
+	return MaxAge
+}
 
 var Tolerance = decimal.RequireFromString("0.00000001")
 
@@ -28,6 +39,7 @@ type Sample struct {
 	Windows                    []ValuationWindow
 	RestCarried                bool
 	AlignedFromMS, AlignedToMS int64
+	MaxAgeMS                   int64
 }
 
 // ValuationWindow preserves each account's collection interval when valuations
@@ -136,6 +148,26 @@ type Quality struct {
 	BoundaryOffsetMS        int64            `json:"boundary_offset_ms"`
 	LaterBoundary           bool             `json:"later_boundary"`
 	RestCarriedPoints       int              `json:"rest_carried_points"`
+	EffectiveFromMS         int64            `json:"effective_from_ms,omitempty"`
+	EffectiveToMS           int64            `json:"effective_to_ms,omitempty"`
+	AlignedStart            bool             `json:"aligned_start,omitempty"`
+	ExpectedIntervals       int              `json:"expected_intervals,omitempty"`
+	CoveredIntervals        int              `json:"covered_intervals,omitempty"`
+}
+
+// VerifiedSummary aggregates performance strictly over reconciled, covered
+// sub-intervals when local gaps prevent a complete range-wide metric.
+type VerifiedSummary struct {
+	Intervals         int              `json:"intervals"`
+	ExpectedIntervals int              `json:"expected_intervals"`
+	Segments          int              `json:"segments"`
+	FromMS            int64            `json:"from_ms,omitempty"`
+	ToMS              int64            `json:"to_ms,omitempty"`
+	NetProfit         *decimal.Decimal `json:"net_profit"`
+	Realized          *decimal.Decimal `json:"realized"`
+	ReturnPct         *decimal.Decimal `json:"return_pct"`
+	MaxDrawdownPct    *decimal.Decimal `json:"max_drawdown_pct"`
+	FloatingChange    *decimal.Decimal `json:"floating_change"`
 }
 
 type Point struct {
@@ -179,19 +211,20 @@ type Drawdown struct {
 }
 
 type Result struct {
-	AccountID   string   `json:"account_id"`
-	Label       string   `json:"label"`
-	Currency    string   `json:"currency"`
-	FromMS      int64    `json:"from_ms"`
-	ToMS        int64    `json:"to_ms"`
-	Metrics     Metrics  `json:"metrics"`
-	Quality     Quality  `json:"quality"`
-	Drawdown    Drawdown `json:"drawdown"`
-	Points      []Point  `json:"points"`
-	Days        []Day    `json:"days"`
-	Months      []Month  `json:"months"`
-	EvidenceID  string   `json:"evidence_id"`
-	Downsampled bool     `json:"downsampled"`
+	AccountID       string           `json:"account_id"`
+	Label           string           `json:"label"`
+	Currency        string           `json:"currency"`
+	FromMS          int64            `json:"from_ms"`
+	ToMS            int64            `json:"to_ms"`
+	Metrics         Metrics          `json:"metrics"`
+	Quality         Quality          `json:"quality"`
+	VerifiedSummary *VerifiedSummary `json:"verified_summary,omitempty"`
+	Drawdown        Drawdown         `json:"drawdown"`
+	Points          []Point          `json:"points"`
+	Days            []Day            `json:"days"`
+	Months          []Month          `json:"months"`
+	EvidenceID      string           `json:"evidence_id"`
+	Downsampled     bool             `json:"downsampled"`
 }
 
 func ptr(v decimal.Decimal) *decimal.Decimal { return &v }

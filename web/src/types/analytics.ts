@@ -36,6 +36,23 @@ export interface PerformanceQuality {
   boundary_offset_ms: number;
   later_boundary: boolean;
   rest_carried_points: number;
+  effective_from_ms?: number;
+  effective_to_ms?: number;
+  aligned_start?: boolean;
+  expected_intervals?: number;
+  covered_intervals?: number;
+}
+export interface PerformanceVerifiedSummary {
+  intervals: number;
+  expected_intervals: number;
+  segments: number;
+  from_ms?: number;
+  to_ms?: number;
+  net_profit: string | null;
+  realized: string | null;
+  return_pct: string | null;
+  max_drawdown_pct: string | null;
+  floating_change: string | null;
 }
 export interface PerformancePoint {
   time_ms: number;
@@ -69,6 +86,7 @@ export interface PerformanceResult {
   to_ms: number;
   metrics: PerformanceMetrics;
   quality: PerformanceQuality;
+  verified_summary?: PerformanceVerifiedSummary;
   drawdown: { peak_ms: number; trough_ms: number; recovered_ms: number | null };
   points: PerformancePoint[];
   days: PerformanceDay[];

@@ -40,9 +40,29 @@ export function signedPercent(value: string | null | undefined): string {
   const formatted = signedMoney(value);
   return formatted === "—" ? formatted : `${formatted}%`;
 }
-export function marginLevel(snapshot: Snapshot | null | undefined): string {
+export function isZeroDecimal(value: string | null | undefined): boolean {
+  return value !== null && value !== undefined && /^-?0(?:\.0+)?$/.test(value);
+}
+export function isFullyHedged(
+  snapshot: Snapshot | null | undefined,
+  hasOpenPositions?: boolean,
+): boolean {
+  return Boolean(
+    snapshot?.margin_available &&
+      isZeroDecimal(snapshot.margin) &&
+      hasOpenPositions === true,
+  );
+}
+export function marginLevel(
+  snapshot: Snapshot | null | undefined,
+  hasOpenPositions?: boolean,
+): string {
   if (!snapshot?.margin_available || snapshot.margin == null) return "—";
-  if (/^0(?:\.0+)?$/.test(snapshot.margin)) return t('format.noMarginUsed');
+  if (isZeroDecimal(snapshot.margin)) {
+    return hasOpenPositions
+      ? t("marginDisplay.fullyHedged")
+      : t("format.noMarginUsed");
+  }
   return percent(snapshot.margin_level);
 }
 export function fundingLabel(state: string): string {

@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"hash"
+	"math"
 	"sort"
 	"strconv"
 	"time"
@@ -59,10 +60,17 @@ type analyticsSource struct {
 	mergedEntries   [][2]int64
 	coverage        []analyticsCoverage
 	covIntervals    []coverageInterval
-	entryHint       int
-	mergedHint      int
-	covHint         int
-	input           analytics.Input
+	entryHint        int
+	mergedHint       int
+	covHint          int
+	wallOffsetValid  bool
+	wallOffsetEntry  int
+	wallOffsetFromMS int64
+	wallOffsetToMS   int64
+	wallOffsetSec    int64
+	covFastFromMS    int64
+	covFastToMS      int64
+	input            analytics.Input
 	cutoff          int64
 	hash            hash.Hash
 	hashBuf         []byte
@@ -105,6 +113,19 @@ func (s *Service) analyticsSourceTx(ctx context.Context, tx *gorm.DB, account st
 		source.input.LedgerReasons = append(source.input.LedgerReasons, "time_unresolved")
 	}
 	fmt.Fprintf(source.hash, "calendar:%s|", evidence)
+	var includedWall uint32
+	hasIncludedWall := false
+	if account.IncludedAtMS != nil {
+		includedWall, hasIncludedWall = source.wall(*account.IncludedAtMS)
+		if !hasIncludedWall && *account.IncludedAtMS < from-margin-analytics.MaxAge-1000 {
+			incEntries, _, err := historicalTimeEntries(ctx, tx, source.server, max(0, *account.IncludedAtMS-margin), *account.IncludedAtMS+margin)
+			if err != nil {
+				return nil, err
+			}
+			probe := analyticsSource{entries: incEntries}
+			includedWall, hasIncludedWall = probe.wall(*account.IncludedAtMS)
+		}
+	}
 	var rawCoverage []struct {
 		storage.HistoryCoverage
 		SourceThroughMS *int64
@@ -112,6 +133,9 @@ func (s *Service) analyticsSourceTx(ctx context.Context, tx *gorm.DB, account st
 	covQuery := tx.WithContext(ctx).Table("history_coverage c").
 		Where("c.account_id=? AND c.unit_revision=?", account.ID, account.UnitRevision).
 		Order("c.start_wall,c.end_wall")
+	if hasIncludedWall {
+		covQuery = covQuery.Where("c.end_wall>?", includedWall)
+	}
 	if source.server.Protocol == "mt5" {
 		covQuery = covQuery.Select(`c.*,(SELECT r.started_at_ms FROM history_runs r WHERE r.account_id=c.account_id AND r.coverage_id=c.id AND r.state='succeeded' AND r.completion_reason=? ORDER BY r.started_at_ms DESC LIMIT 1) AS source_through_ms`, mt5HistoryComplete)
 	} else {
@@ -123,6 +147,12 @@ func (s *Service) analyticsSourceTx(ctx context.Context, tx *gorm.DB, account st
 	source.coverage = make([]analyticsCoverage, 0, len(rawCoverage))
 	for _, row := range rawCoverage {
 		if row.SourceThroughMS == nil {
+			continue
+		}
+		if hasIncludedWall && row.EndWall <= includedWall {
+			continue
+		}
+		if hasIncludedWall && row.CheckedThroughWall != nil && *row.CheckedThroughWall <= includedWall {
 			continue
 		}
 		c := analyticsCoverage{HistoryCoverage: row.HistoryCoverage, SourceThroughMS: *row.SourceThroughMS}
@@ -146,13 +176,22 @@ func (s *Service) analyticsSourceTx(ctx context.Context, tx *gorm.DB, account st
 	}
 	requestedCutoff := source.cutoff
 	var last storage.Snapshot
-	latest := tx.WithContext(ctx).Where("account_id=? AND observed_to_ms<=?", account.ID, source.cutoff).
-		Order("observed_to_ms DESC,id DESC").Limit(1).Find(&last)
-	if latest.Error != nil {
-		return nil, latest.Error
+	var lastMS sql.NullInt64
+	if err := tx.WithContext(ctx).Raw(
+		`SELECT observed_to_ms FROM account_snapshots WHERE account_id=? AND observed_to_ms<=? ORDER BY observed_to_ms DESC, id ASC LIMIT 1`,
+		account.ID, source.cutoff,
+	).Scan(&lastMS).Error; err != nil {
+		return nil, err
 	}
-	if latest.RowsAffected > 0 {
-		source.cutoff = min(source.cutoff, (last.ObservedToMS+analytics.Minute-1)/analytics.Minute*analytics.Minute)
+	if lastMS.Valid {
+		latest := tx.WithContext(ctx).Where("account_id=? AND observed_to_ms=?", account.ID, lastMS.Int64).
+			Order("id DESC").Limit(1).Find(&last)
+		if latest.Error != nil {
+			return nil, latest.Error
+		}
+		if latest.RowsAffected > 0 {
+			source.cutoff = min(source.cutoff, (last.ObservedToMS+analytics.Minute-1)/analytics.Minute*analytics.Minute)
+		}
 	}
 	if err := s.analyticsEvents(ctx, tx, source, from-(marketrest.Interval+marketrest.Grace).Milliseconds()-1000, to+(marketrest.Interval+marketrest.Grace).Milliseconds()+1, request); err != nil {
 		return nil, err
@@ -286,24 +325,60 @@ func (source *analyticsSource) wall(stamp int64) (uint32, bool) {
 		if entry.Zone != "America/New_York" {
 			return 0, false
 		}
-		ny, err := entry.loadLocation()
-		if err != nil {
-			return 0, false
-		}
-		offset = 7200
-		if time.UnixMilli(stamp).In(ny).IsDST() {
-			offset = 10800
+		if source.wallOffsetValid && source.wallOffsetEntry == idx && stamp >= source.wallOffsetFromMS && stamp < source.wallOffsetToMS {
+			offset = source.wallOffsetSec
+		} else {
+			ny, err := entry.loadLocation()
+			if err != nil {
+				return 0, false
+			}
+			local := time.UnixMilli(stamp).In(ny)
+			offset = 7200
+			if local.IsDST() {
+				offset = 10800
+			}
+			zStart, zEnd := local.ZoneBounds()
+			fromBound, toBound := int64(math.MinInt64), int64(math.MaxInt64)
+			if !zStart.IsZero() {
+				fromBound = zStart.UnixMilli()
+			}
+			if !zEnd.IsZero() {
+				toBound = zEnd.UnixMilli()
+			}
+			source.wallOffsetValid = true
+			source.wallOffsetEntry = idx
+			source.wallOffsetFromMS = fromBound
+			source.wallOffsetToMS = toBound
+			source.wallOffsetSec = offset
 		}
 	case "iana":
 		if entry.Zone == "Local" {
 			return 0, false
 		}
-		zone, err := entry.loadLocation()
-		if err != nil {
-			return 0, false
+		if source.wallOffsetValid && source.wallOffsetEntry == idx && stamp >= source.wallOffsetFromMS && stamp < source.wallOffsetToMS {
+			offset = source.wallOffsetSec
+		} else {
+			zone, err := entry.loadLocation()
+			if err != nil {
+				return 0, false
+			}
+			local := time.UnixMilli(stamp).In(zone)
+			_, off := local.Zone()
+			offset = int64(off)
+			zStart, zEnd := local.ZoneBounds()
+			fromBound, toBound := int64(math.MinInt64), int64(math.MaxInt64)
+			if !zStart.IsZero() {
+				fromBound = zStart.UnixMilli()
+			}
+			if !zEnd.IsZero() {
+				toBound = zEnd.UnixMilli()
+			}
+			source.wallOffsetValid = true
+			source.wallOffsetEntry = idx
+			source.wallOffsetFromMS = fromBound
+			source.wallOffsetToMS = toBound
+			source.wallOffsetSec = offset
 		}
-		_, off := time.UnixMilli(stamp).In(zone).Zone()
-		offset = int64(off)
 	default:
 		return 0, false
 	}
@@ -345,6 +420,18 @@ func (source *analyticsSource) utcCovered(from, to int64) bool {
 }
 
 func (source *analyticsSource) covered(from, to int64) bool {
+	if source.account.IncludedAtMS != nil {
+		inc := *source.account.IncludedAtMS
+		if to <= inc {
+			return true
+		}
+		if from < inc {
+			from = inc
+		}
+	}
+	if source.covFastToMS > source.covFastFromMS && from >= source.covFastFromMS && to <= source.covFastToMS {
+		return true
+	}
 	if !source.utcCovered(from, to) {
 		return false
 	}
@@ -374,6 +461,7 @@ func (source *analyticsSource) covered(from, to int64) bool {
 	if idx < 0 {
 		idx = sort.Search(len(intervals), func(i int) bool { return intervals[i].end > pos })
 	}
+	startIdx := idx
 	for pos < end {
 		if idx >= len(intervals) || intervals[idx].start > pos || intervals[idx].through < to {
 			return false
@@ -381,6 +469,45 @@ func (source *analyticsSource) covered(from, to int64) bool {
 		pos = intervals[idx].end
 		source.covHint = idx
 		idx++
+	}
+	// Cache the contiguous fast-path UTC window whenever a single merged rule,
+	// constant-offset time rule segment, and coverage interval span forward.
+	if idx == startIdx+1 && source.mergedHint >= 0 && source.mergedHint < len(source.mergedEntries) &&
+		source.entryHint >= 0 && source.entryHint < len(source.entries) {
+		iv := intervals[startIdx]
+		m := source.mergedEntries[source.mergedHint]
+		e := source.entries[source.entryHint]
+		if from >= m[0] && from >= e.FromUTCMS {
+			fastTo := m[1]
+			if e.UntilUTCMS != nil && *e.UntilUTCMS < fastTo {
+				fastTo = *e.UntilUTCMS
+			}
+			var offsetSec int64
+			offsetOK := false
+			if e.Kind == "observed_offset" {
+				offsetSec = int64(e.OffsetMinutes) * 60
+				offsetOK = true
+			} else if source.wallOffsetValid && source.wallOffsetEntry == source.entryHint && from >= source.wallOffsetFromMS {
+				if source.wallOffsetToMS < fastTo {
+					fastTo = source.wallOffsetToMS
+				}
+				offsetSec = source.wallOffsetSec
+				offsetOK = true
+			}
+			if offsetOK && iv.end <= 2147483647 {
+				ivEndUTC := (int64(iv.end) - offsetSec) * 1000
+				if ivEndUTC < fastTo {
+					fastTo = ivEndUTC
+				}
+				if iv.through < fastTo {
+					fastTo = iv.through
+				}
+				if fastTo > to {
+					source.covFastFromMS = from
+					source.covFastToMS = fastTo
+				}
+			}
+		}
 	}
 	return true
 }
@@ -705,73 +832,26 @@ func (s *Service) analyticsEvents(ctx context.Context, tx *gorm.DB, source *anal
 	return nil
 }
 
-func visitAnalyticsSnapshots(ctx context.Context, tx *gorm.DB, id string, from, to int64, visit func(storage.Snapshot) error) error {
-	const batchSize = 8192
-	stamp, cursor := from, ""
-	for {
-		query := tx.WithContext(ctx).Model(&storage.Snapshot{}).Select(trendColumns).
-			Where("account_id=? AND observed_to_ms>=? AND observed_to_ms<?", id, from, to)
-		if cursor != "" {
-			query = query.Where("(observed_to_ms,id)>(?,?)", stamp, cursor)
-		}
-		rows, err := query.Order("observed_to_ms,id").Limit(batchSize).Rows()
-		if err != nil {
-			return err
-		}
-		batch, err := readTrendBatch(rows, id)
-		if err != nil {
-			return err
-		}
-		for _, snapshot := range batch {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if err := visit(snapshot); err != nil {
-				return err
-			}
-		}
-		if len(batch) < batchSize {
-			return nil
-		}
-		last := batch[len(batch)-1]
-		stamp, cursor = last.ObservedToMS, last.ID
-	}
+func (source *analyticsSource) writeSampleHash(row storage.Snapshot, cadence int) {
+	buf := appendSampleHashLine(source.hashBuf[:0], row, cadence)
+	source.hash.Write(buf)
+	source.hashBuf = buf
 }
 
-func (source *analyticsSource) writeSampleHash(row storage.Snapshot, cadence int) {
+func (source *analyticsSource) writeSampleDayHash(day int64, rawCount int, digest string) {
 	buf := source.hashBuf[:0]
-	buf = append(buf, "sample:"...)
-	buf = append(buf, row.ID...)
+	buf = append(buf, "sample-day:"...)
+	buf = strconv.AppendInt(buf, day, 10)
 	buf = append(buf, ':')
-	buf = strconv.AppendInt(buf, row.ObservedFromMS, 10)
+	buf = strconv.AppendInt(buf, int64(rawCount), 10)
 	buf = append(buf, ':')
-	buf = strconv.AppendInt(buf, row.ObservedToMS, 10)
-	buf = append(buf, ':')
-	buf = append(buf, row.Balance.String()...)
-	buf = append(buf, ':')
-	buf = append(buf, row.Credit.String()...)
-	buf = append(buf, ':')
-	buf = append(buf, row.Equity.String()...)
-	buf = append(buf, ':')
-	buf = append(buf, row.FloatingNetProfit.String()...)
-	buf = append(buf, ':')
-	buf = strconv.AppendInt(buf, row.UnitRevision, 10)
-	buf = append(buf, ':')
-	buf = strconv.AppendInt(buf, row.RestPolicyRevision, 10)
-	buf = append(buf, ':')
-	buf = strconv.AppendBool(buf, row.RestVerified)
-	buf = append(buf, ':')
-	buf = append(buf, row.StateFingerprint...)
-	buf = append(buf, ':')
-	buf = append(buf, row.RestWindowID...)
-	buf = append(buf, ':')
-	buf = strconv.AppendInt(buf, int64(cadence), 10)
+	buf = append(buf, digest...)
 	buf = append(buf, '|')
 	source.hash.Write(buf)
 	source.hashBuf = buf
 }
 
-func (s *Service) analyticsSamples(ctx context.Context, tx *gorm.DB, source *analyticsSource, from, to int64, unit string, nowMS int64) error {
+func (s *Service) analyticsSamples(ctx context.Context, tx *gorm.DB, source *analyticsSource, from, to int64, unit string, nowMS, maxRowID int64) error {
 	input := &source.input
 	input.FromMS, input.ToMS = from, to
 	input.Unclassified = 0
@@ -783,62 +863,80 @@ func (s *Service) analyticsSamples(ctx context.Context, tx *gorm.DB, source *ana
 	count := max(0, int((to-from)/analytics.Minute)+1)
 	input.Samples, input.Coverage = make([]analytics.Sample, count), make([]bool, max(0, count-1))
 	index := 0
-	var previous *storage.Snapshot
+	var (
+		previous *storage.Snapshot
+		prevSnap storage.Snapshot
+	)
+	prevVal := source.prepareValuation(nil, unit)
+	hasEvents := len(input.Events) > 0
 	fill := func(until int64) {
 		for index < count && from+int64(index)*analytics.Minute < until {
 			at := from + int64(index)*analytics.Minute
-			p := source.valuation(previous, at, unit)
-			input.Samples[index] = p
+			prevVal.fillInto(&input.Samples[index], at)
 			if index < len(input.Coverage) {
 				input.Coverage[index] = source.covered(at, at+analytics.Minute)
 			}
 			index++
 		}
 	}
-	padding := (marketrest.Interval + marketrest.Grace).Milliseconds()
-	err := visitAnalyticsSnapshots(ctx, tx, source.account.ID, max(0, from-padding), min(to+padding+1, nowMS+1), func(row storage.Snapshot) error {
-		fill(row.ObservedToMS)
-		if previous != nil && restPairPossible(*previous, row) {
-			valid, err := analyticsRestBridge(ctx, tx, source, *previous, row, unit)
-			if err != nil {
-				return err
-			}
-			if valid {
-				start := max(0, int((previous.ObservedToMS-from+analytics.Minute-1)/analytics.Minute))
-				for i := start; i < index; i++ {
-					if input.Samples[i].Reason != "missing_samples" {
-						continue
+	padding := max((marketrest.Interval+marketrest.Grace).Milliseconds(), 300_000+analytics.MaxAge)
+	snapFrom := max(0, from-padding)
+	snapTo := min(to+padding+1, nowMS+1)
+	closedCutoffMS := nowMS - padding
+	err := s.visitAnalyticsSnapshotsCached(ctx, tx, source.account.ID, snapFrom, snapTo, closedCutoffMS, maxRowID,
+		func(row *storage.Snapshot) error {
+			fill(row.ObservedToMS)
+			if previous != nil && restPairPossible(*previous, *row) {
+				valid, err := analyticsRestBridge(ctx, tx, source, *previous, *row, unit)
+				if err != nil {
+					return err
+				}
+				if valid {
+					baseRest := prevVal.sampleAt(previous.ObservedToMS)
+					baseRest.RestCarried = true
+					start := max(0, int((previous.ObservedToMS-from+analytics.Minute-1)/analytics.Minute))
+					for i := start; i < index; i++ {
+						if input.Samples[i].Reason != "missing_samples" {
+							continue
+						}
+						p := baseRest
+						p.TimeMS = from + int64(i)*analytics.Minute
+						input.Samples[i] = p
 					}
-					p := source.valuation(previous, previous.ObservedToMS, unit)
-					p.TimeMS = from + int64(i)*analytics.Minute
-					p.RestCarried = true
-					input.Samples[i] = p
 				}
 			}
-		}
-		// Retain the original earlier valuation whenever it is unambiguous.
-		// Otherwise try the first later snapshot whose ledger state belongs
-		// to this same boundary, with independently complete bridge evidence.
-		first := max(0, int((row.ObservedToMS-analytics.MaxAge-from+analytics.Minute-1)/analytics.Minute))
-		for i := first; i < index; i++ {
-			if analytics.SampleReason(input.Samples[i], input.Events) != "boundary_event" {
-				continue
+			// Retain the original earlier valuation whenever it is unambiguous.
+			// Otherwise try the first later snapshot whose ledger state belongs
+			// to this same boundary, with independently complete bridge evidence.
+			if hasEvents {
+				first := max(0, int((row.ObservedToMS-analytics.MaxAge-from+analytics.Minute-1)/analytics.Minute))
+				for i := first; i < index; i++ {
+					if analytics.SampleReason(input.Samples[i], input.Events) != "boundary_event" {
+						continue
+					}
+					candidate := source.valuation(row, input.Samples[i].TimeMS, unit)
+					if source.laterValuationUsable(candidate) {
+						input.Samples[i] = candidate
+					}
+				}
 			}
-			candidate := source.valuation(&row, input.Samples[i].TimeMS, unit)
-			if source.laterValuationUsable(candidate) {
-				input.Samples[i] = candidate
+			input.RawSamples++
+			prevSnap = *row
+			previous = &prevSnap
+			prevVal = source.prepareValuation(previous, unit)
+			return nil
+		},
+		func(row *storage.Snapshot) {
+			cadence := -1
+			if row.CollectionIntervalSeconds != nil {
+				cadence = *row.CollectionIntervalSeconds
 			}
-		}
-		input.RawSamples++
-		cadence := -1
-		if row.CollectionIntervalSeconds != nil {
-			cadence = *row.CollectionIntervalSeconds
-		}
-		source.writeSampleHash(row, cadence)
-		snapCopy := row
-		previous = &snapCopy
-		return nil
-	})
+			source.writeSampleHash(*row, cadence)
+		},
+		func(day int64, rawCount int, digest string) {
+			source.writeSampleDayHash(day, rawCount, digest)
+		},
+	)
 	if err != nil {
 		return err
 	}

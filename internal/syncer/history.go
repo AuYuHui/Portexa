@@ -153,18 +153,34 @@ func (e *Engine) runHistory(ctx context.Context, id string) {
 	e.mu.Unlock()
 	dealsTimeout := job.MT5Config != nil && originalOperation == string(mt5.HistoryDeals) && failure.Code == "timeout"
 	deferred := errors.Is(err, errHistoryRetryBudget)
-	if yielded || (!dealsTimeout && !finished.Before(deadline) && errors.Is(fetchCtx.Err(), context.DeadlineExceeded)) {
+	snapshotDeadlineHit := !finished.Before(deadline) && errors.Is(fetchCtx.Err(), context.DeadlineExceeded)
+	// When the upcoming snapshot deadline cuts off a deals read before the
+	// task timeout expires, treat it as a snapshot yield instead of splitting.
+	if yielded || (snapshotDeadlineHit && (!dealsTimeout || ctx.Err() == nil)) {
 		failure = accounts.Failure{Code: "snapshot_deadline", Operation: "history", Canceled: true}
 	} else if deferred {
 		failure.Canceled = true
 	}
 	var protocolFailure *mt4.Error
-	historyPhase := job.MT5Config != nil || originalOperation == "history" || !errors.As(err, &protocolFailure) && result.HistoryComplete
-	var mt5Failure *mt5.HistoryError
-	if errors.As(err, &mt5Failure) {
-		historyPhase = mt5Failure.Phase == mt5.HistoryDeals
+	historyPhase := false
+	if job.MT5Config != nil {
+		var mt5Failure *mt5.HistoryError
+		if errors.As(err, &mt5Failure) {
+			historyPhase = mt5Failure.Phase == mt5.HistoryDeals
+		}
+	} else {
+		historyPhase = originalOperation == "history" || !errors.As(err, &protocolFailure) && result.HistoryComplete
 	}
-	split := !failure.Canceled && (errors.Is(err, ErrHistoryTooLarge) || historyPhase && (failure.Code == "resource_limit" || failure.Code == "timeout"))
+	requestEnd := job.HistoryEndWall()
+	var requestLength uint32
+	if requestEnd > job.Coverage.StartWall {
+		requestLength = requestEnd - job.Coverage.StartWall
+	}
+	coverageWidth := job.Coverage.EndWall - job.Coverage.StartWall
+	timeoutCanSplit := failure.Code != "timeout" ||
+		(requestLength > 2 && (job.MT5Config == nil || coverageWidth > accounts.MT5HistoryTimeoutMinSplitSeconds))
+	split := !failure.Canceled && (errors.Is(err, ErrHistoryTooLarge) ||
+		historyPhase && (failure.Code == "resource_limit" || (failure.Code == "timeout" && timeoutCanSplit)))
 	if split {
 		failure.Permanent = false
 		if job.MT5Config != nil && failure.Code == "resource_limit" {

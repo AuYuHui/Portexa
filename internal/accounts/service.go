@@ -9,6 +9,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	_ "time/tzdata"
 	"unicode/utf8"
@@ -32,13 +33,49 @@ type Service struct {
 	Vault       *vault.Vault
 	AllowTarget TargetPolicy
 	Now         func() time.Time
+	Prober      EndpointProber
+
+	healthMu    sync.RWMutex
+	healthStore EndpointHealthStore
 }
 
 func New(store *storage.Store, key *vault.Vault, policy TargetPolicy) *Service {
 	if policy == nil {
 		policy = PublicTarget
 	}
-	return &Service{Store: store, Vault: key, AllowTarget: policy, Now: time.Now}
+	return &Service{
+		Store:       store,
+		Vault:       key,
+		AllowTarget: policy,
+		Now:         time.Now,
+		healthStore: newDefaultEndpointHealthStore(),
+	}
+}
+
+// SetEndpointHealthStore attaches a runtime endpoint health/circuit store (e.g. syncer.EndpointHealthTracker).
+func (s *Service) SetEndpointHealthStore(store EndpointHealthStore) {
+	s.healthMu.Lock()
+	defer s.healthMu.Unlock()
+	if store == nil {
+		s.healthStore = newDefaultEndpointHealthStore()
+		return
+	}
+	s.healthStore = store
+}
+
+func (s *Service) endpointHealthStore() EndpointHealthStore {
+	s.healthMu.RLock()
+	store := s.healthStore
+	s.healthMu.RUnlock()
+	if store != nil {
+		return store
+	}
+	s.healthMu.Lock()
+	defer s.healthMu.Unlock()
+	if s.healthStore == nil {
+		s.healthStore = newDefaultEndpointHealthStore()
+	}
+	return s.healthStore
 }
 
 type ServerInput struct {

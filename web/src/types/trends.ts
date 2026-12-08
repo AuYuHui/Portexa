@@ -17,6 +17,7 @@ export interface TrendPoint {
   reason: string;
   expected_accounts: number;
   included_accounts: number;
+  missing_accounts?: string[];
   cadence_known: boolean;
   rest_carried: boolean;
 }

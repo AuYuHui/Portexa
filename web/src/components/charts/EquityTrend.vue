@@ -103,6 +103,7 @@ watch(currency, () => { selected.value = undefined; detailPage.value = 0; });
         <span>{{ t('trend.credit') }} {{ money(selected.credit) }} {{ selected.currency }}</span>
         <span>{{ t('account.floatingNetPL') }} {{ money(selected.floating_net_profit) }} {{ selected.currency }}</span>
         <span>{{ t('trend.accountCoverage', { included: selected.included_accounts, expected: selected.expected_accounts }) }}</span>
+        <span v-if="selected.reason === 'missing_samples' && selected.missing_accounts?.length">{{ t('trendGap.missingAccounts', { accounts: selected.missing_accounts.join(t('trendGap.listSeparator')) }) }}</span>
         <span>{{ t('overview.samplingWindow') }} {{ trendDate(selected.observed_from_ms) }} — {{ trendDate(selected.observed_to_ms) }}</span>
       </div>
       <details v-if="events.length" class="trend-events">

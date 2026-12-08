@@ -4,11 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"runtime"
 	"sort"
-	"strconv"
-	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"gorm.io/gorm"
@@ -46,134 +44,6 @@ type AnalyticsReport struct {
 	Stale              bool               `json:"stale"`
 }
 
-type analyticsCacheKey struct {
-	store         *storage.Store
-	revision      int64
-	fromMS        int64
-	toMS          int64
-	accountID     string
-	unit          string
-	tradesOnly    bool
-	nearNowBucket int64
-}
-
-type analyticsCacheEntry struct {
-	key           analyticsCacheKey
-	snapshotTag   string
-	report        AnalyticsReport
-	cutoff        int64
-	freshnessMS   int64
-	checkedMinute int64
-	restAccounts  []storage.Account
-	lastUsed      int64
-}
-
-const analyticsCacheMaxEntries = 64
-
-type analyticsLRUCache struct {
-	mu      sync.Mutex
-	entries map[analyticsCacheKey]*analyticsCacheEntry
-	clock   atomic.Int64
-}
-
-var analyticsResultCache = &analyticsLRUCache{
-	entries: make(map[analyticsCacheKey]*analyticsCacheEntry, analyticsCacheMaxEntries),
-}
-
-func (c *analyticsLRUCache) get(key analyticsCacheKey) (*analyticsCacheEntry, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry, ok := c.entries[key]
-	if ok {
-		entry.lastUsed = c.clock.Add(1)
-	}
-	return entry, ok
-}
-
-func (c *analyticsLRUCache) put(entry *analyticsCacheEntry) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	entry.lastUsed = c.clock.Add(1)
-	if _, exists := c.entries[entry.key]; !exists && len(c.entries) >= analyticsCacheMaxEntries {
-		var oldestKey analyticsCacheKey
-		var oldestTick int64
-		first := true
-		for k, v := range c.entries {
-			if first || v.lastUsed < oldestTick {
-				first = false
-				oldestKey = k
-				oldestTick = v.lastUsed
-			}
-		}
-		delete(c.entries, oldestKey)
-	}
-	c.entries[entry.key] = entry
-}
-
-type analyticsFlightCall struct {
-	done    chan struct{}
-	cancel  context.CancelFunc
-	waiters int
-	entry   *analyticsCacheEntry
-	err     error
-}
-
-type analyticsFlightGroup struct {
-	mu    sync.Mutex
-	calls map[analyticsCacheKey]*analyticsFlightCall
-}
-
-var analyticsFlight = &analyticsFlightGroup{
-	calls: make(map[analyticsCacheKey]*analyticsFlightCall),
-}
-
-func (g *analyticsFlightGroup) do(ctx context.Context, key analyticsCacheKey, fn func(context.Context) (*analyticsCacheEntry, error)) (*analyticsCacheEntry, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	g.mu.Lock()
-	if call, ok := g.calls[key]; ok {
-		call.waiters++
-		g.mu.Unlock()
-		return g.await(ctx, key, call)
-	}
-	workCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	call := &analyticsFlightCall{
-		done:    make(chan struct{}),
-		cancel:  cancel,
-		waiters: 1,
-	}
-	g.calls[key] = call
-	g.mu.Unlock()
-
-	go func() {
-		defer cancel()
-		entry, err := fn(workCtx)
-		call.entry, call.err = entry, err
-		g.mu.Lock()
-		delete(g.calls, key)
-		g.mu.Unlock()
-		close(call.done)
-	}()
-
-	return g.await(ctx, key, call)
-}
-
-func (g *analyticsFlightGroup) await(ctx context.Context, key analyticsCacheKey, call *analyticsFlightCall) (*analyticsCacheEntry, error) {
-	select {
-	case <-call.done:
-		return call.entry, call.err
-	case <-ctx.Done():
-		g.mu.Lock()
-		call.waiters--
-		if call.waiters <= 0 {
-			call.cancel()
-		}
-		g.mu.Unlock()
-		return nil, ctx.Err()
-	}
-}
-
 func (s *Service) validateAnalyticsAt(input AnalyticsRequest, now int64) (AnalyticsRequest, error) {
 	if input.FromMS <= 0 || input.ToMS <= input.FromMS || input.ToMS-input.FromMS > analytics.MaxRange || input.ToMS > now+analytics.Minute ||
 		(input.Unit != "USD" && input.Unit != "native") || input.AccountID == "" && input.Unit != "USD" {
@@ -185,42 +55,6 @@ func (s *Service) validateAnalyticsAt(input AnalyticsRequest, now int64) (Analyt
 		return input, &InputError{"分析区间至少需要两个相邻分钟时点"}
 	}
 	return input, nil
-}
-
-func analyticsSnapshotTagForAccounts(ctx context.Context, tx *gorm.DB, list []storage.Account, input AnalyticsRequest, nowMS int64) (string, error) {
-	if len(list) == 0 {
-		return "", nil
-	}
-	padding := (marketrest.Interval + marketrest.Grace).Milliseconds()
-	snapFrom := max(0, input.FromMS-padding)
-	snapLimit := min(input.ToMS+padding, nowMS)
-	var b strings.Builder
-	b.Grow(len(list) * 64)
-	for _, acc := range list {
-		var row struct {
-			Cnt    int64
-			MaxMS  int64
-			LastID string
-		}
-		if err := tx.WithContext(ctx).Raw(`SELECT COUNT(*) AS cnt,
-			COALESCE(MAX(observed_to_ms), 0) AS max_ms,
-			COALESCE((SELECT id FROM account_snapshots s2 WHERE s2.account_id=? AND s2.observed_to_ms<=? ORDER BY s2.observed_to_ms DESC, s2.id DESC LIMIT 1), '') AS last_id
-			FROM account_snapshots WHERE account_id=? AND observed_to_ms>=? AND observed_to_ms<=?`,
-			acc.ID, snapLimit, acc.ID, snapFrom, snapLimit).Scan(&row).Error; err != nil {
-			return "", err
-		}
-		b.WriteString(acc.ID)
-		b.WriteByte(':')
-		b.WriteString(strconv.FormatInt(acc.RestBlockedUntilMS, 10))
-		b.WriteByte(':')
-		b.WriteString(strconv.FormatInt(row.Cnt, 10))
-		b.WriteByte(':')
-		b.WriteString(strconv.FormatInt(row.MaxMS, 10))
-		b.WriteByte(':')
-		b.WriteString(row.LastID)
-		b.WriteByte('|')
-	}
-	return b.String(), nil
 }
 
 func analyticsAccountQuery(tx *gorm.DB, input AnalyticsRequest) *gorm.DB {
@@ -260,6 +94,25 @@ func (s *Service) finalizeCachedAnalytics(ctx context.Context, entry *analyticsC
 	return view, nil
 }
 
+func (s *Service) cacheEntryValidForSnapshots(ctx context.Context, cached *analyticsCacheEntry, tag string, curMaxRowID int64, input AnalyticsRequest, nowMS int64) bool {
+	if tag != cached.snapshotTag {
+		return false
+	}
+	prevMax := cached.globalMaxRowID.Load()
+	if curMaxRowID <= prevMax {
+		return true
+	}
+	padding := (marketrest.Interval + marketrest.Grace).Milliseconds()
+	snapFrom := max(0, input.FromMS-padding)
+	snapLimit := min(input.ToMS+padding, nowMS)
+	hasNew, err := analyticsHasNewSnapshotInRange(ctx, s.Store.Read, prevMax, snapFrom, snapLimit, input.AccountID)
+	if err != nil || hasNew {
+		return false
+	}
+	cached.globalMaxRowID.Store(curMaxRowID)
+	return true
+}
+
 func (s *Service) Analytics(ctx context.Context, requested AnalyticsRequest) (AnalyticsReport, error) {
 	nowTime := s.Now()
 	nowMS := nowTime.UnixMilli()
@@ -293,16 +146,29 @@ func (s *Service) Analytics(ctx context.Context, requested AnalyticsRequest) (An
 		tradesOnly:    input.TradesOnly,
 		nearNowBucket: nearNowBucket,
 	}
+
 	if cached, ok := analyticsResultCache.get(key); ok {
-		var list []storage.Account
-		if err := analyticsAccountQuery(s.Store.Read.WithContext(ctx), input).Select("id,rest_blocked_until_ms").Find(&list).Error; err == nil {
-			if tag, err := analyticsSnapshotTagForAccounts(ctx, s.Store.Read, list, input, nowMS); err == nil && tag == cached.snapshotTag {
+		var accList []storage.Account
+		if err := analyticsAccountQuery(s.Store.Read.WithContext(ctx), input).Select("id,rest_blocked_until_ms").Find(&accList).Error; err == nil {
+			if tag, maxRowID, err := analyticsSnapshotTagForAccounts(ctx, s.Store.Read, accList, input, nowMS); err == nil &&
+				s.cacheEntryValidForSnapshots(ctx, cached, tag, maxRowID, input, nowMS) {
+				statResultHits.Add(1)
 				return s.finalizeCachedAnalytics(ctx, cached, requested, nowTime)
 			}
 		}
 	}
+	statResultMisses.Add(1)
 
 	entry, err := analyticsFlight.do(ctx, key, func(workCtx context.Context) (*analyticsCacheEntry, error) {
+		if cached, ok := analyticsResultCache.get(key); ok {
+			var accList []storage.Account
+			if err := analyticsAccountQuery(s.Store.Read.WithContext(workCtx), input).Select("id,rest_blocked_until_ms").Find(&accList).Error; err == nil {
+				if tag, maxRowID, err := analyticsSnapshotTagForAccounts(workCtx, s.Store.Read, accList, input, nowMS); err == nil &&
+					s.cacheEntryValidForSnapshots(workCtx, cached, tag, maxRowID, input, nowMS) {
+					return cached, nil
+				}
+			}
+		}
 		return s.computeAnalytics(workCtx, requested, input, nowTime, nearNowBucket)
 	})
 	if err != nil {
@@ -312,18 +178,39 @@ func (s *Service) Analytics(ctx context.Context, requested AnalyticsRequest) (An
 }
 
 func (s *Service) computeAnalytics(ctx context.Context, requested, input AnalyticsRequest, nowTime time.Time, nearNowBucket int64) (*analyticsCacheEntry, error) {
+	statComputes.Add(1)
 	nowMS := nowTime.UnixMilli()
 	view := AnalyticsReport{Accounts: []analytics.Result{}, Events: []analytics.Event{}, Transfers: []analytics.Event{},
 		RequestedFromMS: requested.FromMS, RequestedToMS: requested.ToMS, GeneratedAtMS: nowMS,
 		CalculationVersion: analytics.Version, Method: "linked_modified_dietz", Timezone: "Asia/Shanghai", SamplingMS: analytics.Minute}
 
 	var (
-		cutoff       int64
-		portfolio    *analyticsPortfolio
-		freshnessMS  int64
-		restAccounts []storage.Account
-		snapshotTag  string
+		cutoff         int64
+		portfolio      *analyticsPortfolio
+		freshnessMS    int64
+		restAccounts   []storage.Account
+		snapshotTag    string
+		maxRowID       int64
+		accountResults []analytics.Result
+		calcWG         sync.WaitGroup
+		calcErrMu      sync.Mutex
+		calcErr        error
 	)
+	calcCtx, calcCancel := context.WithCancel(ctx)
+	defer calcCancel()
+	setCalcErr := func(err error) {
+		if err == nil {
+			return
+		}
+		calcErrMu.Lock()
+		if calcErr == nil {
+			calcErr = err
+			calcCancel()
+		}
+		calcErrMu.Unlock()
+	}
+	sem := make(chan struct{}, max(1, runtime.GOMAXPROCS(0)))
+
 	err := s.Store.Read.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var err error
 		view.SourceRevision, err = analyticsRevision(tx)
@@ -337,7 +224,7 @@ func (s *Service) computeAnalytics(ctx context.Context, requested, input Analyti
 		if input.AccountID != "" && len(list) == 0 {
 			return storage.ErrNotFound
 		}
-		snapshotTag, err = analyticsSnapshotTagForAccounts(ctx, tx, list, input, nowMS)
+		snapshotTag, maxRowID, err = analyticsSnapshotTagForAccounts(ctx, tx, list, input, nowMS)
 		if err != nil {
 			return err
 		}
@@ -355,25 +242,35 @@ func (s *Service) computeAnalytics(ctx context.Context, requested, input Analyti
 				return &InputError{"分析区间交易过多，请缩短时间范围"}
 			}
 			if input.AccountID != "" || account.USDScale != nil && account.IncludedAtMS != nil &&
-				(account.RemovedAtMS == nil || *account.RemovedAtMS >= input.ToMS) {
+				(account.RemovedAtMS == nil || *account.RemovedAtMS > input.ToMS) {
 				if source.cutoff >= input.FromMS+analytics.Minute {
 					cutoff = min(cutoff, source.cutoff)
 				}
 			}
 		}
-		portfolio = newAnalyticsPortfolio(input.FromMS, cutoff)
-		for _, source := range sources {
-			if err := s.analyticsSamples(ctx, tx, source, input.FromMS, cutoff, input.Unit, nowMS); err != nil {
-				return err
+		memberCap := 0
+		if input.AccountID == "" {
+			for _, src := range sources {
+				if src.account.USDScale != nil && src.account.IncludedAtMS != nil {
+					memberCap++
+				}
 			}
-			result, err := analytics.Calculate(ctx, source.input, input.AccountID != "")
-			if err != nil {
+		}
+		portfolio = newAnalyticsPortfolio(input.FromMS, cutoff, memberCap)
+		if input.AccountID == "" {
+			accountResults = make([]analytics.Result, len(sources))
+		}
+		for idx, source := range sources {
+			if err := s.analyticsSamples(ctx, tx, source, input.FromMS, cutoff, input.Unit, nowMS, maxRowID); err != nil {
 				return err
 			}
 			if input.AccountID != "" {
+				result, err := analytics.Calculate(ctx, source.input, true)
+				if err != nil {
+					return err
+				}
 				view.Result = result
 			} else {
-				view.Accounts = append(view.Accounts, result)
 				if source.account.USDScale == nil {
 					view.ExcludedAccounts++
 				} else if source.account.IncludedAtMS == nil {
@@ -383,6 +280,21 @@ func (s *Service) computeAnalytics(ctx context.Context, requested, input Analyti
 						return err
 					}
 				}
+				// Pipeline per-account CPU calculation concurrently while subsequent accounts read from SQLite.
+				inp := source.input
+				slot := idx
+				calcWG.Add(1)
+				go func() {
+					defer calcWG.Done()
+					sem <- struct{}{}
+					defer func() { <-sem }()
+					res, err := analytics.Calculate(calcCtx, inp, false)
+					if err != nil {
+						setCalcErr(err)
+						return
+					}
+					accountResults[slot] = res
+				}()
 			}
 			for _, event := range source.input.Events {
 				if event.TimeMS < input.FromMS || event.TimeMS >= cutoff || event.Trading() || event.Kind == "credit" {
@@ -422,14 +334,23 @@ func (s *Service) computeAnalytics(ctx context.Context, requested, input Analyti
 		return nil
 	}, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
+		calcCancel()
+		calcWG.Wait()
 		return nil, err
 	}
 
 	if input.AccountID == "" {
-		view.Result, err = analytics.Calculate(ctx, portfolio.input, true)
+		view.Result, err = analytics.Calculate(calcCtx, portfolio.input, true)
+		calcWG.Wait()
 		if err != nil {
 			return nil, err
 		}
+		if calcErr != nil {
+			return nil, calcErr
+		}
+		view.Accounts = accountResults
+	} else {
+		calcWG.Wait()
 	}
 	view.Stale = cutoff < view.GeneratedAtMS-freshnessMS
 	sort.SliceStable(view.Accounts, func(i, j int) bool {
@@ -462,6 +383,7 @@ func (s *Service) computeAnalytics(ctx context.Context, requested, input Analyti
 		checkedMinute: nowMS / analytics.Minute,
 		restAccounts:  restAccounts,
 	}
+	entry.globalMaxRowID.Store(maxRowID)
 	analyticsResultCache.put(entry)
 	return entry, nil
 }

@@ -5,11 +5,15 @@ import { computed, ref, watch } from "vue";
 import { LoaderCircle } from "@lucide/vue";
 import { api } from "../api";
 import { refreshAccounts } from "../state";
-import type { DirectoryServerName, Server } from "../types";
+import type { DirectoryServerName, Endpoint, Server } from "../types";
+import {
+  buildServerRegistrationResult,
+  type ServerRegistrationResult,
+} from "./settings/opsWizardHelpers";
 
 const { t } = useI18n();
 const props = defineProps<{ server?: Server; mt5Selection?: DirectoryServerName }>();
-const emit = defineEmits<{ cancel: []; saved: [] }>();
+const emit = defineEmits<{ cancel: []; saved: [result: ServerRegistrationResult] }>();
 const broker = ref(props.mt5Selection?.broker_name ?? "");
 const name = ref(props.mt5Selection?.server_name ?? "");
 const address = ref("");
@@ -32,23 +36,46 @@ async function submit() {
   busy.value = true;
   error.value = "";
   try {
+    let result: ServerRegistrationResult;
     if (props.server) {
-      await api(`/servers/${props.server.id}/endpoints`, "POST", {
-        ip_address: address.value,
-        port: port.value,
-        keep_existing: !replaceAll.value,
-      });
+      const endpoint = await api<Endpoint>(
+        `/servers/${props.server.id}/endpoints`,
+        "POST",
+        {
+          ip_address: address.value,
+          port: port.value,
+          keep_existing: !replaceAll.value,
+        },
+      );
+      result = buildServerRegistrationResult(
+        props.server,
+        "endpoint_added",
+        endpoint,
+      );
     } else {
-      await api("/servers", "POST", {
+      const created = await api<{
+        server: {
+          id: string;
+          protocol: Server["protocol"];
+          broker_name: string;
+          server_name: string;
+        };
+        endpoint: Endpoint;
+      }>("/servers", "POST", {
         protocol: protocol.value,
         broker_name: broker.value,
         server_name: name.value,
         ip_address: address.value,
         port: port.value,
       });
+      result = buildServerRegistrationResult(
+        { ...created.server, endpoints: [created.endpoint] },
+        "created",
+        created.endpoint,
+      );
     }
     await refreshAccounts();
-    emit("saved");
+    emit("saved", result);
   } catch (e) {
     error.value = (e as Error).message;
   } finally {

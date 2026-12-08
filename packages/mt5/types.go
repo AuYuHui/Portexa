@@ -46,6 +46,9 @@ type SnapshotOptions struct {
 	// DisableFallback prevents retrying with a compact catalog if a full catalog
 	// sync fails due to peer close or frame size limits.
 	DisableFallback bool
+	// DialTimeout optionally bounds only TCP dial establishment.
+	// When <= 0, the default dial timeout is used.
+	DialTimeout time.Duration
 	// OnPhase optionally receives redacted timing and diagnostic phase events.
 	OnPhase func(SnapshotPhaseEvent)
 }

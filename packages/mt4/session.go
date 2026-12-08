@@ -99,8 +99,9 @@ func OpenSession(ctx context.Context, config Config, options SessionOptions) (*S
 	}
 
 	syncOpts := Options{
-		TableCache: options.TableCache,
-		OnPhase:    options.OnPhase,
+		TableCache:  options.TableCache,
+		DialTimeout: options.DialTimeout,
+		OnPhase:     options.OnPhase,
 	}
 	conn, initial, rawSession, err := authenticateAndSync(ctx, config, syncOpts, connectTimeout)
 	if err != nil {

@@ -33,6 +33,11 @@ type Config struct {
 	Logger                  *slog.Logger
 	Directory               *discovery.Catalog
 	StreamHeartbeatInterval time.Duration
+	EndpointProber          accounts.EndpointProber
+	DataDir                 string
+	DBPath                  string
+	BackupDir               string
+	StreamStatus            accounts.StreamStatusProvider
 }
 
 type Server struct {
@@ -118,6 +123,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/auth/touch", s.protected(s.touch))
 	s.mux.HandleFunc("PUT /api/auth/password", s.protected(s.password))
 	s.mux.HandleFunc("GET /api/overview", s.protected(s.overview))
+	s.mux.HandleFunc("GET /api/system/status", s.protected(s.systemStatus))
 	s.mux.HandleFunc("GET /api/analytics", s.protected(s.analytics))
 	s.mux.HandleFunc("GET /api/analytics/activity", s.protected(s.analyticsActivity))
 	s.mux.HandleFunc("POST /api/analytics/transfers", s.protected(s.matchAnalyticsTransfer))
@@ -133,6 +139,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/servers/{id}/endpoints", s.protected(s.newEndpoint))
 	s.mux.HandleFunc("PUT /api/servers/{id}/time-zone", s.protected(s.confirmServerTime))
 	s.mux.HandleFunc("POST /api/endpoints/{id}/review", s.protected(s.review))
+	s.mux.HandleFunc("POST /api/endpoints/{id}/probe", s.protected(s.probeEndpoint))
+	s.mux.HandleFunc("POST /api/endpoints/{id}/retire", s.protected(s.retireEndpoint))
+	s.mux.HandleFunc("POST /api/endpoints/{id}/restore", s.protected(s.restoreEndpoint))
 	s.mux.HandleFunc("GET /api/accounts", s.protected(s.list))
 	s.mux.HandleFunc("POST /api/accounts", s.protected(s.createAccount))
 	s.mux.HandleFunc("GET /api/accounts/{id}", s.protected(s.detail))
@@ -235,7 +244,7 @@ func fail(w http.ResponseWriter, err error) {
 		code, message = 429, err.Error()
 	case errors.Is(err, discovery.ErrUnavailable):
 		code, message = 502, err.Error()
-	case errors.Is(err, accounts.ErrEndpoint), errors.Is(err, accounts.ErrTarget), errors.Is(err, accounts.ErrPaused):
+	case errors.Is(err, accounts.ErrEndpoint), errors.Is(err, accounts.ErrTarget), errors.Is(err, accounts.ErrPaused), errors.Is(err, accounts.ErrLastEndpoint):
 		code, message = 409, err.Error()
 	case errors.Is(err, accounts.ErrServerTime):
 		code, message = 409, err.Error()

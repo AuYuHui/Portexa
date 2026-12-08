@@ -108,8 +108,12 @@ const rows = computed(() =>
                 "
                 >{{
                   row.quality.reasons.length
-                    ? t("analytics.insufficient")
-                    : t("analytics.confirmedRange")
+                    ? row.verified_summary
+                      ? t("analyticsStatus.partialVerifiedShort")
+                      : t("analytics.insufficient")
+                    : row.quality.aligned_start
+                      ? t("analyticsStatus.confirmedFromFirst")
+                      : t("analytics.confirmedRange")
                 }}</span
               >
               <small

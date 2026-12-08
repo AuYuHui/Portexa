@@ -79,13 +79,26 @@ func calendar(ctx context.Context, input Input, reasons []string, uncoveredPrefi
 		a := sort.Search(len(input.Samples), func(i int) bool { return input.Samples[i].TimeMS >= from })
 		b := sort.Search(len(input.Samples), func(i int) bool { return input.Samples[i].TimeMS > to })
 		sampleCount := b - a
+		relStart, relEnd, dayHasEffective := effectiveSampleBounds(reasons[a:b])
+		effA, effB := a, b
+		effFrom, effTo := from, to
+		if dayHasEffective {
+			effA = a + relStart
+			effB = a + relEnd + 1
+			effFrom = input.Samples[effA].TimeMS
+			effTo = input.Samples[effB-1].TimeMS
+		}
+		scopeFrom, scopeTo := effFrom, effTo
+		if !dayHasEffective || effB-effA < 2 {
+			scopeFrom, scopeTo = from, to
+		}
 
 		ledgerReasons := make([]string, len(input.LedgerReasons), len(input.LedgerReasons)+4)
 		copy(ledgerReasons, input.LedgerReasons)
 		capitalReasons := make([]string, len(input.CapitalReasons), len(input.CapitalReasons)+2)
 		copy(capitalReasons, input.CapitalReasons)
 		for _, issue := range input.ScopedReasons {
-			if issue.FromMS < to && issue.ToMS > from {
+			if issue.FromMS < scopeTo && issue.ToMS > scopeFrom {
 				if issue.Capital {
 					capitalReasons = append(capitalReasons, issue.Reason)
 				} else {
@@ -93,7 +106,8 @@ func calendar(ctx context.Context, input Input, reasons []string, uncoveredPrefi
 				}
 			}
 		}
-		historyComplete := sampleCount >= 2 && b-1 <= len(input.Coverage) && uncoveredPrefix[b-1]-uncoveredPrefix[a] == 0
+		effCount := effB - effA
+		historyComplete := sampleCount >= 2 && effCount >= 2 && effB-1 <= len(input.Coverage) && uncoveredPrefix[effB-1]-uncoveredPrefix[effA] == 0
 		if !historyComplete {
 			ledgerReasons = append(ledgerReasons, "history_incomplete")
 		}
@@ -105,7 +119,7 @@ func calendar(ctx context.Context, input Input, reasons []string, uncoveredPrefi
 			ledgerReasons = append(ledgerReasons, "time_unresolved")
 		}
 
-		events := eventsBetween(input.Events, from, to)
+		events := eventsBetween(input.Events, effFrom, effTo)
 		sum := totalEvents(events)
 		tradeReasons := unique(ledgerReasons)
 		profitReasons := make([]string, 0, len(tradeReasons)+len(capitalReasons)+6)
@@ -128,21 +142,25 @@ func calendar(ctx context.Context, input Input, reasons []string, uncoveredPrefi
 		var floatingChange, netProfit Metric
 		var boundaryOffsetMS int64
 		var laterBoundary bool
-		if sampleCount < 2 {
+		if sampleCount < 2 || (dayHasEffective && effCount < 2) {
 			profitReasons = append(profitReasons, "insufficient_samples")
 		} else {
-			firstSample, lastSample := input.Samples[a], input.Samples[b-1]
+			firstIdx, lastIdx := a, b-1
+			if dayHasEffective {
+				firstIdx, lastIdx = effA, effB-1
+			}
+			firstSample, lastSample := input.Samples[firstIdx], input.Samples[lastIdx]
 			boundaryOffsetMS = max(0,
 				firstSample.TimeMS-firstSample.ObservedFromMS, firstSample.ObservedToMS-firstSample.TimeMS,
 				lastSample.TimeMS-lastSample.ObservedFromMS, lastSample.ObservedToMS-lastSample.TimeMS)
 			laterBoundary = firstSample.ObservedToMS > firstSample.TimeMS || lastSample.ObservedToMS > lastSample.TimeMS
-			if reasons[a] != "" {
-				profitReasons = append(profitReasons, "missing_start", reasons[a])
+			if reasons[firstIdx] != "" {
+				profitReasons = append(profitReasons, "missing_start", reasons[firstIdx])
 			}
-			if reasons[b-1] != "" {
-				profitReasons = append(profitReasons, "missing_end", reasons[b-1])
+			if reasons[lastIdx] != "" {
+				profitReasons = append(profitReasons, "missing_end", reasons[lastIdx])
 			}
-			if reasons[a] == "" && reasons[b-1] == "" {
+			if reasons[firstIdx] == "" && reasons[lastIdx] == "" {
 				floatingChange = known(lastSample.Floating.Sub(firstSample.Floating).Sub(sum.floatingCapital))
 				_, _, ok := reconcile(firstSample, lastSample, sum)
 				if len(tradeReasons) == 0 && !ok {
@@ -230,6 +248,106 @@ func reducePoints(points []Point) ([]Point, bool) {
 		if selected[i] {
 			out = append(out, p)
 		}
+	}
+	return out, true
+}
+
+type rawPoint struct {
+	timeMS    int64
+	segment   int
+	reason    string
+	eq        decimal.Decimal
+	netProfit decimal.Decimal
+	nav       decimal.Decimal
+	peak      decimal.Decimal
+	hasEq     bool
+	hasSeries bool
+}
+
+func rawPointHasGreaterDD(a, b *rawPoint) bool {
+	aZero := a.nav.GreaterThanOrEqual(a.peak)
+	bZero := b.nav.GreaterThanOrEqual(b.peak)
+	if aZero {
+		return false
+	}
+	if bZero {
+		return true
+	}
+	if a.peak.Equal(b.peak) {
+		return a.nav.LessThan(b.nav)
+	}
+	return a.nav.Mul(b.peak).LessThan(b.nav.Mul(a.peak))
+}
+
+// reduceRawPoints performs the exact same bucket extrema selection as reducePoints,
+// using monotonic nav/peak order and deferring ReturnPct/DrawdownPct arithmetic and
+// decimal pointer allocations to only the <= 1,680 selected display points.
+func reduceRawPoints(points []rawPoint) ([]Point, bool) {
+	n := len(points)
+	selected := make([]bool, n)
+	selectedCount := 0
+	mark := func(idx int) {
+		if idx >= 0 && !selected[idx] {
+			selected[idx] = true
+			selectedCount++
+		}
+	}
+	for bucket := 0; bucket < 240; bucket++ {
+		a, b := bucket*n/240, (bucket+1)*n/240
+		mark(a)
+		mark(b - 1)
+		minProfit, maxProfit, minReturn, maxReturn, maxDD := -1, -1, -1, -1, -1
+		for i := a; i < b; i++ {
+			p := &points[i]
+			if !p.hasSeries {
+				continue
+			}
+			if minProfit < 0 || p.netProfit.LessThan(points[minProfit].netProfit) {
+				minProfit = i
+			}
+			if maxProfit < 0 || p.netProfit.GreaterThan(points[maxProfit].netProfit) {
+				maxProfit = i
+			}
+			if minReturn < 0 || p.nav.LessThan(points[minReturn].nav) {
+				minReturn = i
+			}
+			if maxReturn < 0 || p.nav.GreaterThan(points[maxReturn].nav) {
+				maxReturn = i
+			}
+			if maxDD < 0 || rawPointHasGreaterDD(p, &points[maxDD]) {
+				maxDD = i
+			}
+		}
+		mark(minProfit)
+		mark(maxProfit)
+		mark(minReturn)
+		mark(maxReturn)
+		mark(maxDD)
+	}
+	out := make([]Point, 0, selectedCount)
+	for i := range points {
+		if !selected[i] {
+			continue
+		}
+		rp := &points[i]
+		p := Point{TimeMS: rp.timeMS, Segment: rp.segment, Reason: rp.reason}
+		if rp.hasEq {
+			p.StatisticalEquity = ptr(rp.eq)
+		}
+		if rp.hasSeries {
+			ret := decimal.Zero
+			if !rp.nav.Equal(decimalOne) {
+				ret = rp.nav.Sub(decimalOne).Mul(decimalHundred)
+			}
+			dd := decimal.Zero
+			if rp.nav.LessThan(rp.peak) {
+				dd = decimalOne.Sub(rp.nav.DivRound(rp.peak, 24)).Mul(decimalHundred)
+			}
+			p.NetProfit = ptr(rp.netProfit)
+			p.ReturnPct = ptr(ret)
+			p.DrawdownPct = ptr(dd)
+		}
+		out = append(out, p)
 	}
 	return out, true
 }

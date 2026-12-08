@@ -18,6 +18,8 @@ import {
   dailyLabel,
   percent,
   marginLevel,
+  isZeroDecimal,
+  isFullyHedged,
   fundingLabel,
 } from "../format";
 import StatusBadge from "./StatusBadge.vue";
@@ -31,6 +33,13 @@ const filtered = computed(() =>
       .includes(props.search.toLowerCase()),
   ),
 );
+function accountHasOpenPositions(account: Account): boolean {
+  if (typeof account.open_positions_count === "number") {
+    return account.open_positions_count > 0;
+  }
+  const floating = account.snapshot?.floating_net_profit;
+  return Boolean(floating && !isZeroDecimal(floating));
+}
 function dailyCell(account: Account, field: "net_profit" | "balance_change") {
   const daily = account.daily;
   if (!daily) return "—";
@@ -173,12 +182,19 @@ const columns: ColumnDef<Account>[] = [
   {
     id: "margin_level",
     header: () => t('account.marginLevel'),
-    cell: ({ row: { original: a } }) =>
-      h(
+    cell: ({ row: { original: a } }) => {
+      const hasOpen = accountHasOpenPositions(a);
+      const hedged = isFullyHedged(a.snapshot, hasOpen);
+      return h(
         "span",
-        { title: t('account.accountEquityUsedMargin') },
-        marginLevel(a.snapshot),
-      ),
+        {
+          title: hedged
+            ? t("marginDisplay.fullyHedgedTooltip")
+            : t("account.accountEquityUsedMargin"),
+        },
+        marginLevel(a.snapshot, hasOpen),
+      );
+    },
   },
   {
     id: "funding",

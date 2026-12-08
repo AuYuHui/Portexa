@@ -1,0 +1,28 @@
+{
+  "marginDisplay": {
+    "fullyHedged": "完全锁仓",
+    "usedMarginHedged": "已用 {value1} {value2}（锁仓免保证金）",
+    "fullyHedgedTooltip": "当前存在多空对冲持仓，经纪商按锁仓规则免收已用保证金，因此无法按净值 ÷ 已用保证金计算百分比。"
+  },
+  "trendGap": {
+    "missingAccounts": "缺少：{accounts}",
+    "listSeparator": "、"
+  },
+  "analyticsStatus": {
+    "alignedStartReady": "自首次采样起已核对",
+    "partialVerifiedBanner": "存在局部缺口 · 已核对区段可用",
+    "partialVerifiedShort": "部分已核对",
+    "verifiedSegmentsEstimate": "按已核对区段估算",
+    "confirmedFromFirst": "自首次采样起已核对",
+    "sampleEstimateFromFirst": "自首次采样起估算",
+    "alignedStartNotice": "所选起点早于首个有效采样，已自动自 {time} 起统计。",
+    "effectiveWindow": "有效统计区间",
+    "historyIntervalCoverage": "历史覆盖 {covered} / {total} 分钟间隔。",
+    "historyPartialCoverage": "局部覆盖（{covered} / {total} 分钟间隔）",
+    "verifiedSegments": "已核对区段",
+    "verifiedCoverageBrief": "已核对 {covered} / {total} 分钟（{segments} 段）",
+    "verifiedSummaryNotice": "当前仅汇总已核对的 {covered} / {total} 分钟（{segments} 段），未涵盖缺口区间。",
+    "verifiedBreakdownTag": "（含已核对区段参考）",
+    "verifiedSegmentWindow": "已核对区段范围：{from} — {to}（共 {covered} / {total} 分钟，{segments} 段）。"
+  }
+}

@@ -56,6 +56,9 @@ type SessionOptions struct {
 	FullCatalog *bool
 	// DisableFallback prevents retrying compact catalog if full catalog fails.
 	DisableFallback bool
+	// DialTimeout optionally bounds only TCP dial establishment during OpenSession.
+	// When <= 0, the default dial timeout is used.
+	DialTimeout time.Duration
 	// OnPhase optionally receives redacted timing and diagnostic events during OpenSession.
 	OnPhase func(SnapshotPhaseEvent)
 	// KeepaliveInterval sets how often zero-payload Type 0x0A keepalives are sent (default 10s).

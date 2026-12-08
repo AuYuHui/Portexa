@@ -89,7 +89,7 @@ function draw() {
         const index = items.map((item) => pointIndex(item.data)).find((value) => value !== undefined);
         const point = index === undefined ? undefined : props.points[index];
         if (!point) return "";
-        return [
+        const lines = [
           trendDate(point.time_ms),
           `${t("account.equity")}  ${money(point.equity)} ${point.currency}`,
           `${t("account.balance")}  ${money(point.balance)} ${point.currency}`,
@@ -97,7 +97,15 @@ function draw() {
           `${t("account.floatingNetPL")}  ${money(point.floating_net_profit)} ${point.currency}`,
           pointQuality(point),
           t("trend.accountCoverage", { included: point.included_accounts, expected: point.expected_accounts }),
-        ].join("\n");
+        ];
+        if (point.reason === "missing_samples" && point.missing_accounts?.length) {
+          lines.push(
+            t("trendGap.missingAccounts", {
+              accounts: point.missing_accounts.join(t("trendGap.listSeparator")),
+            }),
+          );
+        }
+        return lines.join("\n");
       } },
     dataZoom: [
       { type: "inside", ...zoom, zoomOnMouseWheel: "ctrl", moveOnMouseMove: true, preventDefaultMouseMove: false },

@@ -78,6 +78,9 @@ type Options struct {
 	// tables in memory and sends their 16-byte MD5 digests to avoid downloading
 	// unchanged broker tables on every Fetch.
 	TableCache *TableCache
+	// DialTimeout optionally bounds only TCP dial establishment.
+	// When <= 0, TCP dialing shares the session timeout / caller deadline.
+	DialTimeout time.Duration
 	// OnPhase optionally receives redacted timing and error-class telemetry
 	// for each Fetch phase.
 	OnPhase func(PhaseEvent)

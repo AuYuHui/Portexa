@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -44,7 +45,11 @@ func collectionConnectionFailure(err error) bool {
 		return failure.Code == mt4.ConnectionFailed || failure.Code == mt4.Timeout
 	}
 	var socket *net.OpError
-	return errors.As(err, &socket) || errors.Is(err, context.DeadlineExceeded) ||
+	var netErr net.Error
+	return errors.As(err, &socket) ||
+		(errors.As(err, &netErr) && netErr.Timeout()) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, os.ErrDeadlineExceeded) ||
 		errors.Is(err, mt5.ErrConnection) || errors.Is(err, net.ErrClosed) ||
 		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }

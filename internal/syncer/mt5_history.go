@@ -13,6 +13,11 @@ import (
 	"portexa/mt5"
 )
 
+const (
+	mt5StreamHistoryBudget   = 12 * time.Second
+	mt5StreamFallbackReserve = 8 * time.Second
+)
+
 func (e *Engine) readMT5Deals(ctx context.Context, target endpointAttempt, window mt5.HistoryRange, currency string, limit int, logger *slog.Logger) ([]storage.HistoryOrder, error) {
 	logger = logger.With("attempt", target.number, "endpoint_revision", target.Revision,
 		"setup_budget_ms", target.setupTimeout.Milliseconds())
@@ -21,7 +26,19 @@ func (e *Engine) readMT5Deals(ctx context.Context, target endpointAttempt, windo
 	reused := false
 	if e.streams != nil {
 		started := time.Now()
-		streamRes, used, streamErr := e.streams.TryFetchMT5History(ctx, target.accountID, target.ID, window)
+		streamCtx := ctx
+		streamCancel := func() {}
+		if deadline, ok := ctx.Deadline(); ok {
+			remaining := time.Until(deadline)
+			if remaining > mt5StreamFallbackReserve {
+				budget := min(mt5StreamHistoryBudget, remaining-mt5StreamFallbackReserve)
+				streamCtx, streamCancel = context.WithTimeout(ctx, budget)
+			}
+		} else {
+			streamCtx, streamCancel = context.WithTimeout(ctx, mt5StreamHistoryBudget)
+		}
+		streamRes, used, streamErr := e.streams.TryFetchMT5History(streamCtx, target.accountID, target.ID, window)
+		streamCancel()
 		if used {
 			if streamErr == nil {
 				result = streamRes
@@ -48,6 +65,7 @@ func (e *Engine) readMT5Deals(ctx context.Context, target endpointAttempt, windo
 	if !reused {
 		result, err = e.fetchMT5History(ctx, *target.MT5, window, mt5.HistoryOptions{
 			SetupTimeout: target.setupTimeout,
+			DialTimeout:  e.dialTimeout,
 			OnPhaseEvent: func(ev mt5.HistoryPhaseEvent) {
 				if target.telemetry != nil {
 					target.telemetry.recordMT5HistoryPhase(ev)

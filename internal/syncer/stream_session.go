@@ -219,7 +219,8 @@ func (e *Engine) openStreamForSpec(ctx context.Context, spec accounts.LiveJobSpe
 		if isMT5 {
 			cache := e.caches.MT5(spec.Account.ServerID, target.ID)
 			mt5Sess, err = e.streams.openMT5(openCtx, *target.MT5, mt5.SessionOptions{
-				Cache: cache,
+				Cache:       cache,
+				DialTimeout: e.dialTimeout,
 				OnPhase: func(ev mt5.SnapshotPhaseEvent) {
 					if e.phaseObserver != nil {
 						e.phaseObserver(PhaseEvent{
@@ -243,6 +244,7 @@ func (e *Engine) openStreamForSpec(ctx context.Context, spec accounts.LiveJobSpe
 			mt4Sess, err = e.streams.openMT4(openCtx, target.MT4, mt4.SessionOptions{
 				TableCache:     cache,
 				ConnectTimeout: e.timeout,
+				DialTimeout:    e.dialTimeout,
 				OnPhase: func(ev mt4.PhaseEvent) {
 					if e.phaseObserver != nil {
 						e.phaseObserver(PhaseEvent{

@@ -1,21 +1,26 @@
 <script setup lang="ts">
 import { localizeMessage } from "../i18n";
 import { useI18n } from "vue-i18n";
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { useQuery } from "@tanstack/vue-query";
 import { ShieldCheck, LoaderCircle } from "@lucide/vue";
 import type { Account, Server } from "../types";
 import { api } from "../api";
 import { refreshAccounts } from "../state";
+import { pickPreferredEndpointId } from "./settings/opsWizardHelpers";
 
 const { t } = useI18n();
-const props = defineProps<{ account?: Account }>();
+const props = defineProps<{
+  account?: Account;
+  initialServerId?: string;
+  initialEndpointId?: string;
+}>();
 const emit = defineEmits<{ cancel: []; saved: [] }>();
 const { data: servers, error: loadError } = useQuery({
   queryKey: ["servers"],
   queryFn: () => api<Server[]>("/servers"),
 });
-const serverID = ref(props.account?.server_id || "");
+const serverID = ref(props.account?.server_id || props.initialServerId || "");
 const endpointID = ref(props.account?.endpoint_id || "");
 const backupEndpointIDs = ref([
   props.account?.backup_endpoint_ids?.[0] ?? "",
@@ -63,9 +68,26 @@ const configuredEndpointsValid = computed(() =>
   ),
 );
 function selectServer() {
-  endpointID.value = endpoints.value[0]?.id || "";
+  endpointID.value = pickPreferredEndpointId(server.value);
   backupEndpointIDs.value = ["", ""];
 }
+
+watch(
+  [() => props.initialServerId, () => props.initialEndpointId, servers],
+  ([nextServerId, nextEndpointId]) => {
+    if (props.account) return;
+    if (nextServerId && !serverID.value) {
+      serverID.value = nextServerId;
+    }
+    if (!serverID.value || !server.value) return;
+    const valid = endpoints.value.some((ep) => ep.id === endpointID.value);
+    if (!endpointID.value || !valid) {
+      endpointID.value = pickPreferredEndpointId(server.value, nextEndpointId);
+      backupEndpointIDs.value = ["", ""];
+    }
+  },
+  { immediate: true },
+);
 function normalizeBackups() {
   const ids = backupEndpointIDs.value.filter((id) => id && id !== endpointID.value);
   backupEndpointIDs.value = [ids[0] ?? "", ids[1] ?? ""];
@@ -135,6 +157,14 @@ async function submit() {
     </p>
     <p v-if="servers && !servers.length" class="notice notice-warning">
       {{ t('accountForm.closeThisWindowFirstThenRegisterAndIndependently') }}
+    </p>
+    <p
+      v-if="!account && initialServerId && server && server.id === serverID"
+      class="notice notice-subtle"
+      data-account-preselected-hint
+    >
+      <ShieldCheck :size="16" />
+      {{ t("settingsOverhaul.accountPreselectedHint", { server: server.server_name }) }}
     </p>
     <label class="field"
       >{{ t('accountForm.accountName') }}<input

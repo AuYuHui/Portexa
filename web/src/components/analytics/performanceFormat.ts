@@ -1,5 +1,6 @@
 import { t } from "../../i18n";
 import { fundCategoryLabel } from "../../format";
+import type { PerformanceMetric, PerformanceResult } from "../../types/analytics";
 
 export function profitTone(value: string | null | undefined) {
   if (value == null) return "is-missing";
@@ -35,6 +36,50 @@ export function performanceReason(reason: string): string {
 }
 export function performanceReasons(reasons: string[]): string {
   return [...new Set(reasons.map(performanceReason))].join(" · ");
+}
+export function performancePrimaryReason(reasons: string[]): string {
+  return reasons.length ? performanceReason(reasons[0]!) : "";
+}
+export function hasVerifiedPerformanceSegments(result: PerformanceResult): boolean {
+  return Boolean(
+    result.verified_summary ||
+      result.points.some((point) => point.net_profit !== null || point.return_pct !== null),
+  );
+}
+export type PerformanceKpiKey = "net" | "return" | "realized" | "drawdown";
+export type PerformanceKpiSource = "strict" | "verified-segments" | "unavailable";
+export interface ResolvedPerformanceKpi {
+  value: string | null;
+  source: PerformanceKpiSource;
+  metric: PerformanceMetric;
+}
+export function resolvePerformanceKpi(
+  result: PerformanceResult,
+  key: PerformanceKpiKey,
+): ResolvedPerformanceKpi {
+  const metric =
+    key === "net"
+      ? result.metrics.net_profit
+      : key === "return"
+        ? result.metrics.return_pct
+        : key === "realized"
+          ? result.metrics.realized
+          : result.metrics.max_drawdown_pct;
+  if (metric.value !== null) {
+    return { value: metric.value, source: "strict", metric };
+  }
+  const verifiedValue =
+    key === "net"
+      ? result.verified_summary?.net_profit ?? null
+      : key === "return"
+        ? result.verified_summary?.return_pct ?? null
+        : key === "realized"
+          ? result.verified_summary?.realized ?? null
+          : result.verified_summary?.max_drawdown_pct ?? null;
+  if (verifiedValue !== null) {
+    return { value: verifiedValue, source: "verified-segments", metric };
+  }
+  return { value: null, source: "unavailable", metric };
 }
 export function performanceEvent(kind: string): string {
   if (kind === "trade") return t("analytics.trade");

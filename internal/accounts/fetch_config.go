@@ -57,15 +57,11 @@ func (s *Service) targetConfig(tx *gorm.DB, account storage.Account, endpoint st
 }
 
 func (s *Service) fetchConfig(tx *gorm.DB, account storage.Account) (mt4.Config, error) {
-	id := collectionEndpointID(account)
-	if id != account.PinnedEndpointID && !slices.Contains(backupIDs(account), id) {
-		return mt4.Config{}, ErrEndpoint
-	}
-	endpoint, err := s.validEndpoint(tx, id, account.ServerID)
+	endpoints, err := s.collectionEndpoints(tx, account)
 	if err != nil {
 		return mt4.Config{}, err
 	}
-	cfg, err := s.targetConfig(tx, account, endpoint)
+	cfg, err := s.targetConfig(tx, account, endpoints[0])
 	if cfg.MT5 != nil {
 		return mt4.Config{}, ErrPaused
 	}

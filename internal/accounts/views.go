@@ -15,12 +15,14 @@ import (
 
 type ServerView struct {
 	storage.Server
-	Endpoints         []storage.Endpoint `json:"endpoints"`
-	TimeZone          string             `json:"time_zone"`
-	TimeZoneVerified  bool               `json:"time_zone_verified"`
-	TimeRulesetID     string             `json:"time_ruleset_id"`
-	TimeMode          string             `json:"time_mode"`
-	AutomaticTimeZone AutomaticTimeZone  `json:"automatic_time_zone"`
+	Endpoints             []EndpointView    `json:"endpoints"`
+	ActiveEndpointsCount  int               `json:"active_endpoints_count"`
+	HealthyEndpointsCount int               `json:"healthy_endpoints_count"`
+	TimeZone              string            `json:"time_zone"`
+	TimeZoneVerified      bool              `json:"time_zone_verified"`
+	TimeRulesetID         string            `json:"time_ruleset_id"`
+	TimeMode              string            `json:"time_mode"`
+	AutomaticTimeZone     AutomaticTimeZone `json:"automatic_time_zone"`
 }
 
 type PositionView struct {
@@ -49,6 +51,7 @@ type AccountView struct {
 	NextSyncAtMS                       int64             `json:"next_sync_at_ms"`
 	SyncState                          string            `json:"sync_state"`
 	Snapshot                           *storage.Snapshot `json:"snapshot"`
+	OpenPositionsCount                 int               `json:"open_positions_count"`
 	LastRun                            *storage.SyncRun  `json:"last_run"`
 	Stale                              bool              `json:"stale"`
 	MarketRest                         bool              `json:"market_rest"`
@@ -110,20 +113,47 @@ type Overview struct {
 
 func (s *Service) Servers(ctx context.Context) ([]ServerView, error) {
 	views := make([]ServerView, 0)
+	runtimeSnapshots := s.endpointHealthStore().EndpointHealthSnapshots()
+	now := s.Now()
+	nowMS := now.UnixMilli()
 	err := s.Store.Read.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var servers []storage.Server
 		if err := tx.Order("created_at_ms, id").Find(&servers).Error; err != nil {
 			return err
 		}
+		boundCounts, err := boundEndpointAccountCounts(tx)
+		if err != nil {
+			return err
+		}
 		for _, server := range servers {
-			automatic, err := automaticClockView(tx, server, s.Now())
+			automatic, err := automaticClockView(tx, server, now)
 			if err != nil {
 				return err
 			}
-			view := ServerView{Server: server, Endpoints: make([]storage.Endpoint, 0), TimeMode: "unavailable",
-				AutomaticTimeZone: automatic}
-			if err := tx.Where("server_id = ?", server.ID).Order("revision DESC").Find(&view.Endpoints).Error; err != nil {
+			var rawEndpoints []storage.Endpoint
+			if err := tx.Where("server_id = ?", server.ID).Order("revision DESC").Find(&rawEndpoints).Error; err != nil {
 				return err
+			}
+			endpoints, err := buildEndpointViews(tx, rawEndpoints, boundCounts, runtimeSnapshots, nowMS)
+			if err != nil {
+				return err
+			}
+			activeCount, healthyCount := 0, 0
+			for _, ep := range endpoints {
+				if ep.Approved() {
+					activeCount++
+					if ep.HealthStatus == EndpointHealthHealthy {
+						healthyCount++
+					}
+				}
+			}
+			view := ServerView{
+				Server:                server,
+				Endpoints:             endpoints,
+				ActiveEndpointsCount:  activeCount,
+				HealthyEndpointsCount: healthyCount,
+				TimeMode:              "unavailable",
+				AutomaticTimeZone:     automatic,
 			}
 			var rule serverTimeRule
 			query := tx.Where("server_id = ?", server.ID)
@@ -224,6 +254,13 @@ func (s *Service) readView(tx *gorm.DB, account storage.Account, now int64, sett
 		}
 		hideUnverifiedMT5Margin(view.Protocol, &snapshot)
 		view.Snapshot = &snapshot
+		var openCount int64
+		if err := tx.Model(&storage.Position{}).
+			Where("account_id = ? AND snapshot_id = ? AND command IN (0, 1)", account.ID, *account.CurrentSnapshotID).
+			Count(&openCount).Error; err != nil {
+			return view, err
+		}
+		view.OpenPositionsCount = int(openCount)
 	}
 	var run storage.SyncRun
 	err = tx.Where("account_id = ?", account.ID).Order("started_at_ms DESC, id DESC").First(&run).Error
