@@ -88,14 +88,36 @@ def check_realized_calendar(page, original, english, artifacts):
     # Missing ledger evidence remains unknown, independently of valuation gaps.
     days[2]["realized"] = {"value": None, "reasons": ["history_incomplete"]}
     days[2]["trades"] = None
+    row = body["accounts"][0]
+    row["account_id"] = "synthetic-archive"
+    row["label"] = "Synthetic archived account"
+    row["quality"]["reasons"] = ["history_incomplete"]
+    for key in ("net_profit", "return_pct", "max_drawdown_pct", "current_drawdown_pct"):
+        row["metrics"][key] = deepcopy(days[2]["realized"])
+    row["verified_summary"] = {
+        "intervals": 4, "expected_intervals": 5, "segments": 2,
+        "net_profit": "80", "return_pct": "8", "max_drawdown_pct": "0",
+    }
+    days[2]["history_gaps"] = [{
+        "account_id": row["account_id"], "from_ms": days[2]["from_ms"], "to_ms": days[2]["from_ms"] + 60000,
+    }]
     result["months"][0]["realized"] = deepcopy(days[2]["realized"])
     with page.expect_response("**/api/analytics?*"):
         refresh.click()
+    contribution = page.locator(".performance-account-table tbody tr").filter(has_text=row["label"])
+    partial = contribution.locator('[data-contribution-source="verified-segments"]')
+    expect(partial).to_have_count(3)
+    expect(partial.first).to_contain_text("+80.00")
+    expect(partial.last).to_contain_text("0.00%")
+    expect(contribution.locator("td").nth(4)).to_have_text("—")
     expect(flat).to_have_class("performance-calendar-day is-missing")
     expect(flat.locator("[data-calendar-realized]")).to_have_text("Pending" if english else "待确认")
     expect(page.locator("[data-calendar-month-realized]")).to_have_text("Pending" if english else "待确认")
     flat.click()
     expect(dialog.locator('[data-day-metric="realized"] dd')).to_have_text("Pending" if english else "待确认")
+    expect(dialog.locator("[data-day-reasons]")).to_contain_text("History coverage is incomplete" if english else "历史覆盖不完整")
+    expect(dialog.locator("[data-day-reasons]")).to_contain_text("00:00")
+    expect(dialog.locator("[data-day-reasons]")).to_contain_text(row["label"])
     expect(dialog).to_contain_text("No verified trades" if english else "暂无可确认的交易订单")
     dialog.get_by_role("button", name="Close" if english else "关闭", exact=True).click()
     page.unroute("**/api/analytics?*", respond)

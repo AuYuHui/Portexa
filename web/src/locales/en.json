@@ -732,7 +732,7 @@
     "loss": "Loss",
     "flat": "Flat",
     "contribution": "Account contribution",
-    "comparisonHint": "Same interval, cutoff and minute standard. Unavailable metrics do not participate in their ranking.",
+    "comparisonHint": "Only full-period metrics are ranked. Segment estimates cover each account’s verified minutes only.",
     "account": "Account",
     "dataQuality": "Data quality and calculation evidence",
     "observations": "Valuation coverage {valid} / {total} minute points",

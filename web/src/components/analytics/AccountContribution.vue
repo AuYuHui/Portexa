@@ -5,7 +5,7 @@ import { RouterLink } from "vue-router";
 import { ArrowUpRight, ArrowDownUp } from "@lucide/vue";
 import { signedMoney, percent } from "../../format";
 import type { PerformanceResult } from "../../types/analytics";
-import { performanceReasons } from "./performanceFormat";
+import { performanceReasons, resolvePerformanceKpi } from "./performanceFormat";
 const props = defineProps<{ accounts: PerformanceResult[] }>();
 const { t } = useI18n();
 const sort = ref<"return_pct" | "net_profit" | "max_drawdown_pct">(
@@ -18,6 +18,20 @@ function compare(a: string, b: string): number {
   const x = BigInt(`${wholeA}${fractionA.padEnd(digits, "0")}`);
   const y = BigInt(`${wholeB}${fractionB.padEnd(digits, "0")}`);
   return x < y ? -1 : x > y ? 1 : 0;
+}
+const columns = ["net", "return", "drawdown"] as const;
+function contributionCells(row: PerformanceResult) {
+  return columns.map((key) => {
+    const { value, source } = resolvePerformanceKpi(row, key);
+    return {
+      key,
+      source,
+      formatted: key === "net" ? signedMoney(value) : percent(value),
+      tone: key === "net" && value !== null
+        ? (value.startsWith("-") ? "negative" : "positive")
+        : "",
+    };
+  });
 }
 const rows = computed(() =>
   [...props.accounts].sort((a, b) => {
@@ -82,20 +96,16 @@ const rows = computed(() =>
               }}</small>
             </td>
             <td
+              v-for="cell in contributionCells(row)"
+              :key="cell.key"
               class="text-right num"
-              :class="
-                row.metrics.net_profit.value?.startsWith('-')
-                  ? 'negative'
-                  : 'positive'
-              "
+              :class="cell.tone"
+              :data-contribution-source="cell.source"
             >
-              {{ signedMoney(row.metrics.net_profit.value) }}
-            </td>
-            <td class="text-right num">
-              {{ percent(row.metrics.return_pct.value) }}
-            </td>
-            <td class="text-right num">
-              {{ percent(row.metrics.max_drawdown_pct.value) }}
+              {{ cell.formatted }}
+              <small v-if="cell.source === 'verified-segments'">
+                {{ t("analyticsStatus.verifiedSegmentsEstimate") }}
+              </small>
             </td>
             <td class="text-right num">
               {{ percent(row.metrics.current_drawdown_pct.value) }}
@@ -116,6 +126,13 @@ const rows = computed(() =>
                       : t("analytics.confirmedRange")
                 }}</span
               >
+              <small v-if="row.verified_summary?.intervals">
+                {{ t("analyticsStatus.verifiedCoverageBrief", {
+                  covered: row.verified_summary.intervals,
+                  total: row.verified_summary.expected_intervals,
+                  segments: row.verified_summary.segments,
+                }) }}
+              </small>
               <small
                 v-if="row.quality.reasons.length"
                 :title="performanceReasons(row.quality.reasons)"

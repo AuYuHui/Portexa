@@ -64,6 +64,7 @@ export interface PerformancePoint {
   reason: string;
 }
 export interface PerformanceDay {
+  history_gaps?: { account_id: string; from_ms: number; to_ms: number }[];
   date: string;
   from_ms: number;
   to_ms: number;

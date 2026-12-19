@@ -51,7 +51,7 @@ func seedAnalytics(ctx context.Context, s *accounts.Service) error {
 			if err := tx.Where("account_id=?", account.ID).Delete(&storage.Position{}).Error; err != nil {
 				return err
 			}
-			if err := tx.Model(&account).Updates(map[string]any{"current_snapshot_id": nil, "created_at_ms": from.Add(-time.Hour).UnixMilli(), "included_at_ms": from.Add(-time.Minute).UnixMilli(), "sync_enabled": false}).Error; err != nil {
+			if err := tx.Model(&account).Updates(map[string]any{"current_snapshot_id": nil, "created_at_ms": from.Add(-4*time.Hour).UnixMilli(), "included_at_ms": from.Add(-3*time.Hour).UnixMilli(), "sync_enabled": false}).Error; err != nil {
 				return err
 			}
 			return tx.Where("account_id=?", account.ID).Delete(&storage.Snapshot{}).Error
@@ -99,7 +99,7 @@ func seedAnalytics(ctx context.Context, s *accounts.Service) error {
 				SourceRunID: run.ID, SourceHash: hash[:], UnitRevision: account.UnitRevision, NativeCurrency: *account.Currency,
 				Command: 0, OpenTimeWall: uint32(at.Add(-time.Hour).Unix()), CloseTimeWall: uint32(at.Unix()), EventTimeWall: uint32(at.Unix()),
 				Profit: decimal.NewFromInt(7), NetProfit: decimal.NewFromInt(7), Symbol: "EURUSD", Comment: "Synthetic midnight close"})
-			// An older published trade predates the verified calendar. A 90-day
+			// An older member trade predates the verified calendar. A 90-day
 			// request must flag it without hiding healthy recent calendar days.
 			old := uint32(from.Add(-2 * time.Hour).Unix())
 			hash = sha256.Sum256([]byte("synthetic-unresolved-calendar-trade"))

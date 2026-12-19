@@ -65,7 +65,10 @@ const currentAccount = computed(() =>
 );
 const names = computed(() =>
   Object.fromEntries(
-    (accounts.value || []).map((item) => [item.id, item.label]),
+    [
+      ...(data.value?.accounts ?? []).map((item) => [item.account_id, item.label]),
+      ...(accounts.value ?? []).map((item) => [item.id, item.label]),
+    ],
   ),
 );
 const ranges: { value: TrendRange; label: string }[] = [

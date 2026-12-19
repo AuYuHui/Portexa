@@ -138,7 +138,10 @@ def check_locale(browser, origin, locale, artifacts):
         page.get_by_role("button", name="Apply time range" if english else "应用时间范围", exact=True).click()
     options = page.locator("#analytics-account option").evaluate_all("items => items.map(item => ({value:item.value,text:item.textContent}))")
     usc = next(item["value"] for item in options if "100102" in item["text"])
-    with page.expect_response(analysis_response) as response:
+    def account_response(response):
+        return analysis_response(response) and parse_qs(urlparse(response.url).query).get("account_id") == [usc]
+
+    with page.expect_response(account_response) as response:
         page.locator("#analytics-account").select_option(usc)
     converted = response.value.json()["result"]
     with page.expect_response(analysis_response) as response:

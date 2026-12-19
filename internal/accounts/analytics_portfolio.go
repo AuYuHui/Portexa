@@ -135,8 +135,14 @@ func (s *Service) addAnalyticsPortfolio(ctx context.Context, tx *gorm.DB, p *ana
 		}
 		for i := covStart; i < covEnd; i++ {
 			from, to := input.FromMS+int64(i)*analytics.Minute, input.FromMS+int64(i+1)*analytics.Minute
-			if *a.IncludedAtMS < to && (a.RemovedAtMS == nil || *a.RemovedAtMS > from) {
-				input.Coverage[i] = input.Coverage[i] && source.input.Coverage[i]
+			if source.input.Coverage[i] || *a.IncludedAtMS >= to || (a.RemovedAtMS != nil && *a.RemovedAtMS <= from) {
+				continue
+			}
+			input.Coverage[i] = false
+			if n := len(input.HistoryGaps); n > 0 && input.HistoryGaps[n-1].AccountID == a.ID && input.HistoryGaps[n-1].ToMS == from {
+				input.HistoryGaps[n-1].ToMS = to
+			} else {
+				input.HistoryGaps = append(input.HistoryGaps, analytics.HistoryGap{AccountID: a.ID, FromMS: from, ToMS: to})
 			}
 		}
 	}
@@ -149,12 +155,18 @@ func (s *Service) addAnalyticsPortfolio(ctx context.Context, tx *gorm.DB, p *ana
 			input.ScopedReasons = append(input.ScopedReasons, issue)
 		}
 	}
-	input.UnresolvedTimes += source.input.UnresolvedTimes
-	if source.input.UnresolvedTimes > 0 {
+	// This source is also the contribution row. Retain the common ranking
+	// period, but only count intervals fully inside membership for estimates.
+	// The portfolio has already consumed its own entry/exit minute coverage.
+	clear(source.input.Coverage[:min(startIdx, len(source.input.Coverage))])
+	clear(source.input.Coverage[max(0, endIdx-1):])
+	if len(source.unresolvedWalls) > 0 {
+		source.input.UnresolvedTimes = source.unresolvedInMembership(input.FromMS, input.ToMS)
+		input.UnresolvedTimes += source.input.UnresolvedTimes
 		for _, day := range analytics.CalendarDays(input.FromMS, input.ToMS) {
-			if *a.IncludedAtMS < day.ToMS && (a.RemovedAtMS == nil || *a.RemovedAtMS > day.FromMS) {
-				input.UnresolvedTimesByDay[day.Date] += source.input.UnresolvedTimesByDay[day.Date]
-			}
+			count := source.unresolvedInMembership(day.FromMS, day.ToMS)
+			source.input.UnresolvedTimesByDay[day.Date] = count
+			input.UnresolvedTimesByDay[day.Date] += count
 		}
 	}
 	for _, event := range source.input.Events {
@@ -426,4 +438,30 @@ func (s *Service) finishAnalyticsPortfolio(ctx context.Context, tx *gorm.DB, p *
 
 func transferKey(event analytics.Event) string {
 	return fmt.Sprintf("%s:%d:%d", event.AccountID, event.Ticket, event.Revision)
+}
+
+// The account query may cover a longer history than its membership, even on
+// the same Beijing date. Intersect before expanding unknown wall-clock ranges.
+func (source *analyticsSource) unresolvedInMembership(from, to int64) int {
+	a := source.account
+	if a.IncludedAtMS == nil || *a.IncludedAtMS >= to || a.RemovedAtMS != nil && *a.RemovedAtMS <= from {
+		return 0
+	}
+	idx := int((from - source.input.FromMS) / analytics.Minute)
+	if sample := source.input.Samples[idx]; sample.Reason == "" {
+		from = min(from, sample.ObservedFromMS-999)
+	}
+	from = max(from, *a.IncludedAtMS)
+	to++ // Include the end valuation's uncertainty, but never a removed member.
+	if a.RemovedAtMS != nil {
+		to = min(to, *a.RemovedAtMS)
+	}
+	ranges := eventWallRanges(source.entries, from, to)
+	count := 0
+	for _, wall := range source.unresolvedWalls {
+		if wallCouldAffect(wall, ranges) {
+			count++
+		}
+	}
+	return count
 }

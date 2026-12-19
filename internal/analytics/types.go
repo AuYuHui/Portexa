@@ -4,7 +4,7 @@ package analytics
 
 import "github.com/shopspring/decimal"
 
-const Version = "analytics-v9-partial-segments"
+const Version = "analytics-v10-historical-clock"
 const Minute int64 = 60_000
 const MaxAge int64 = 90_000
 const MaxRange int64 = 90 * 24 * 60 * Minute
@@ -98,6 +98,7 @@ type Input struct {
 	// independently scoped counts, including each day's beginning uncertainty.
 	UnresolvedTimesByDay map[string]int
 	ScopedReasons        []ScopedReason
+	HistoryGaps          []HistoryGap
 }
 
 // ScopedReason keeps dated ledger and capital failures local to the interval
@@ -180,20 +181,28 @@ type Point struct {
 	Reason            string           `json:"reason"`
 }
 
+// HistoryGap is a continuous run of uncovered member minutes, end exclusive.
+type HistoryGap struct {
+	AccountID string `json:"account_id"`
+	FromMS    int64  `json:"from_ms"`
+	ToMS      int64  `json:"to_ms"`
+}
+
 type Day struct {
-	Date              string `json:"date"`
-	FromMS            int64  `json:"from_ms"`
-	ToMS              int64  `json:"to_ms"`
-	Partial           bool   `json:"partial"`
-	NetProfit         Metric `json:"net_profit"`
-	Realized          Metric `json:"realized"`
-	FloatingChange    Metric `json:"floating_change"`
-	OtherIncome       Metric `json:"other_income"`
-	Costs             Metric `json:"costs"`
-	Trades            *int   `json:"trades"`
-	BoundaryOffsetMS  int64  `json:"boundary_offset_ms"`
-	LaterBoundary     bool   `json:"later_boundary"`
-	RestCarriedPoints int    `json:"rest_carried_points"`
+	HistoryGaps       []HistoryGap `json:"history_gaps,omitempty"`
+	Date              string       `json:"date"`
+	FromMS            int64        `json:"from_ms"`
+	ToMS              int64        `json:"to_ms"`
+	Partial           bool         `json:"partial"`
+	NetProfit         Metric       `json:"net_profit"`
+	Realized          Metric       `json:"realized"`
+	FloatingChange    Metric       `json:"floating_change"`
+	OtherIncome       Metric       `json:"other_income"`
+	Costs             Metric       `json:"costs"`
+	Trades            *int         `json:"trades"`
+	BoundaryOffsetMS  int64        `json:"boundary_offset_ms"`
+	LaterBoundary     bool         `json:"later_boundary"`
+	RestCarriedPoints int          `json:"rest_carried_points"`
 }
 
 type Month struct {

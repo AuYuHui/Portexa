@@ -66,7 +66,11 @@ func TestAnalyticsCalendarScopesUnresolvedTimesToEachDay(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if wide.Result.Quality.UnresolvedTimes == 0 {
+		// The older trade precedes membership, but remains unresolved on the account.
+		if account == "" && wide.Result.Quality.UnresolvedTimes != 0 {
+			t.Fatal("portfolio counted a pre-membership trade")
+		}
+		if account != "" && wide.Result.Quality.UnresolvedTimes == 0 {
 			t.Fatal("fixture did not exercise unresolved history")
 		}
 		req.FromMS = start.Add(24 * time.Hour).UnixMilli()
@@ -84,6 +88,9 @@ func TestAnalyticsCalendarScopesUnresolvedTimesToEachDay(t *testing.T) {
 				if day.Trades == nil || *day.Trades != 1 {
 					t.Fatal("wrong daily trade count", day.Trades)
 				}
+			}
+			if account == "" && day.Date == "2026-11-11" && (day.Realized.Value != nil || !slices.Contains(day.Realized.Reasons, "no_members")) {
+				t.Fatal("date before membership must not report zero", day)
 			}
 			if account != "" && day.Date == "2026-11-11" && day.Realized.Value != nil {
 				t.Fatal("unresolved day was treated as verified", day)

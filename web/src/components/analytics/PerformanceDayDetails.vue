@@ -7,7 +7,7 @@ import { api } from "../../api";
 import { signedMoney } from "../../format";
 import { localizeMessage } from "../../i18n";
 import { trendDate } from "../charts/trendFormat";
-import { profitTone } from "./performanceFormat";
+import { performanceReasons, profitTone } from "./performanceFormat";
 import type {
   PerformanceActivity,
   PerformanceDay,
@@ -80,6 +80,13 @@ const clock = new Intl.DateTimeFormat("en-GB", {
     <p v-if="day.partial" class="muted small" data-day-window>
       {{ trendDate(day.from_ms, true) }} – {{ trendDate(day.to_ms, true) }} · {{ t("trend.beijing") }}
     </p>
+    <div v-if="day.realized.value === null" class="notice notice-warning" data-day-reasons>
+      {{ performanceReasons(day.realized.reasons) }}
+      <div v-for="gap in day.history_gaps" :key="gap.account_id + ':' + gap.from_ms">
+        {{ accountNames[gap.account_id] || t("analytics.account") }} ·
+        {{ trendDate(gap.from_ms, true) }} – {{ trendDate(gap.to_ms, true) }} · {{ t("trend.beijing") }}
+      </div>
+    </div>
     <h3>{{ t("analytics.activity") }}</h3>
     <p v-if="error" role="alert" class="notice notice-error">
       {{ localizeMessage(error.message) }}

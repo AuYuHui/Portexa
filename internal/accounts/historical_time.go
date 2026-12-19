@@ -20,7 +20,10 @@ func historicalTimeEntries(ctx context.Context, tx *gorm.DB, server storage.Serv
 		Order("revision").Find(&rules).Error; err != nil {
 		return nil, "", err
 	}
-	entries := trendTimeEntries(rules, from, to)
+	entries, err := historicalRules(ctx, tx, server, rules, from, to)
+	if err != nil {
+		return nil, "", err
+	}
 	measured := false
 	for _, entry := range entries {
 		measured = measured || entry.Kind == "observed_offset"

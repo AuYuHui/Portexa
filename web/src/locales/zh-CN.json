@@ -732,7 +732,7 @@
     "loss": "亏损",
     "flat": "持平",
     "contribution": "账户贡献",
-    "comparisonHint": "同一统计区间、截止时间与分钟标准；缺失指标不参与该项排名。",
+    "comparisonHint": "只对完整区间的指标排名。区段估算仅涵盖各账户已核对的分钟。",
     "account": "账户",
     "dataQuality": "数据质量与计算依据",
     "observations": "估值覆盖 {valid} / {total} 分钟点",

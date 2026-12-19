@@ -108,8 +108,17 @@ func calendar(ctx context.Context, input Input, reasons []string, uncoveredPrefi
 		}
 		effCount := effB - effA
 		historyComplete := sampleCount >= 2 && effCount >= 2 && effB-1 <= len(input.Coverage) && uncoveredPrefix[effB-1]-uncoveredPrefix[effA] == 0
-		if !historyComplete {
+		var gaps []HistoryGap
+		if !dayHasEffective || effFrom == to {
+			ledgerReasons = append(ledgerReasons, "no_members")
+		} else if !historyComplete {
 			ledgerReasons = append(ledgerReasons, "history_incomplete")
+			for _, gap := range input.HistoryGaps {
+				gap.FromMS, gap.ToMS = max(scopeFrom, gap.FromMS), min(scopeTo, gap.ToMS)
+				if gap.FromMS < gap.ToMS {
+					gaps = append(gaps, gap)
+				}
+			}
 		}
 		unresolvedTimes := input.UnresolvedTimes
 		if input.UnresolvedTimesByDay != nil {
@@ -185,7 +194,7 @@ func calendar(ctx context.Context, input Input, reasons []string, uncoveredPrefi
 			trades = &value
 		}
 		*day = Day{Date: day.Date, FromMS: from, ToMS: to,
-			Partial: day.Partial, NetProfit: netProfit,
+			Partial: day.Partial, NetProfit: netProfit, HistoryGaps: gaps,
 			Realized: realized, FloatingChange: floatingChange,
 			OtherIncome: otherIncome, Costs: costs, Trades: trades,
 			BoundaryOffsetMS: boundaryOffsetMS, LaterBoundary: laterBoundary,
