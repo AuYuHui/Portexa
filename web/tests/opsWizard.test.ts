@@ -13,12 +13,12 @@ import {
   evaluateSystemOpsAlert,
   findNewlyRegisteredServer,
   formatBytes,
-  pickPreferredEndpointId,
 } from "../src/components/settings/opsWizardHelpers";
 
 function makeEndpoint(overrides: Partial<Endpoint> = {}): Endpoint {
   return {
     id: "ep-1",
+    server_id: "srv-1",
     revision: 1,
     ip_address: "203.0.113.10",
     port: 443,
@@ -221,11 +221,10 @@ test("server registration to account preselection wizard state flow", () => {
   assert.equal(state.preselectedServerId, undefined);
 
   // User completes ReviewForm verification
-  state = applyEndpointVerified(state, manualServer, "ep-manual-1");
+  state = applyEndpointVerified(state, manualServer);
   assert.equal(state.banner?.mode, "endpoint_verified");
   assert.equal(state.banner?.hasVerifiedEndpoint, true);
   assert.equal(state.preselectedServerId, "srv-manual");
-  assert.equal(state.preselectedEndpointId, "ep-manual-1");
 
   // Direct card click preselects another server without dropping unrelated banner until connected/dismissed
   state = applyPreselectServerForAccount(state, "srv-old");
@@ -234,44 +233,4 @@ test("server registration to account preselection wizard state flow", () => {
 
   state = dismissWizardBanner(state);
   assert.equal(state.banner, null);
-});
-
-test("pickPreferredEndpointId prioritizes healthy verified endpoints and respects explicit selection", () => {
-  const epRetired = makeEndpoint({ id: "ep-ret", revision: 4, state: "retired" });
-  const epOpen = makeEndpoint({
-    id: "ep-open",
-    revision: 3,
-    health_status: "circuit_open",
-  });
-  const epDegraded = makeEndpoint({
-    id: "ep-deg",
-    revision: 2,
-    health_status: "degraded",
-  });
-  const epHealthy = makeEndpoint({
-    id: "ep-ok",
-    revision: 1,
-    health_status: "healthy",
-  });
-  const server = makeServer({
-    endpoints: [epRetired, epOpen, epDegraded, epHealthy],
-  });
-
-  // Automatically prefers healthy over newer circuit_open/degraded/retired endpoints
-  assert.equal(pickPreferredEndpointId(server), "ep-ok");
-
-  // Respects explicit verified preference when provided
-  assert.equal(pickPreferredEndpointId(server, "ep-deg"), "ep-deg");
-
-  // Ignores retired explicit preference and falls back to healthiest verified endpoint
-  assert.equal(pickPreferredEndpointId(server, "ep-ret"), "ep-ok");
-
-  // Returns empty string when server has no verified endpoints
-  const pendingOnly = makeServer({
-    endpoints: [
-      makeEndpoint({ id: "ep-p", state: "pending", risk_accepted_at_ms: null }),
-    ],
-  });
-  assert.equal(pickPreferredEndpointId(pendingOnly), "");
-  assert.equal(pickPreferredEndpointId(undefined), "");
 });

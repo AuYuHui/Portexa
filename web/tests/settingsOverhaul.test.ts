@@ -39,6 +39,7 @@ function makeSnapshot(overrides: Partial<Snapshot> = {}): Snapshot {
 function makeEndpoint(overrides: Partial<Endpoint> = {}): Endpoint {
   return {
     id: "ep-1",
+    server_id: "srv-1",
     revision: 1,
     ip_address: "203.0.113.10",
     port: 443,
@@ -289,14 +290,14 @@ test("evaluateServerRedundancy detects single-point risk for servers and active 
   assert.equal(okStatus.noHealthyEndpoint, false);
   assert.deepEqual(okStatus.singlePointAccounts, []);
 
-  // Even when the server has 2 healthy endpoints, an active account bound to only 1 is flagged
+  // The server pool also covers legacy accounts with no explicit backups.
   const accountSpof = evaluateServerRedundancy(dualHealthyServer, [
     redundantAccount,
     singleBoundAccount,
     pausedAccount,
   ]);
   assert.equal(accountSpof.singlePointRisk, false);
-  assert.deepEqual(accountSpof.singlePointAccounts, ["Single Bound"]);
+  assert.deepEqual(accountSpof.singlePointAccounts, []);
 
   // Server with 1 healthy + 1 circuit_open endpoint triggers server-level single-point warning
   const degradedServer = makeServer({
@@ -344,11 +345,11 @@ test("assessRetireImpact and endpointBoundCount identify retirement risk and err
     makeAccount({ id: "a2", endpoint_id: "ep-2", backup_endpoint_ids: [] }),
   ];
 
-  assert.equal(endpointBoundCount(ep1, accounts), 1);
+  assert.equal(endpointBoundCount(ep1, accounts), 2);
   assert.equal(endpointBoundCount(ep2, accounts), 2);
 
   const impact = assessRetireImpact(server, ep1, accounts);
-  assert.equal(impact.boundAccounts, 1);
+  assert.equal(impact.boundAccounts, 2);
   assert.equal(impact.causesSinglePoint, true);
 
   assert.equal(normalizeEndpointErrorCode("dial_timeout"), "timeout");

@@ -56,6 +56,8 @@ const emit = defineEmits<{
 }>();
 
 const probingIds = reactive<Record<string, boolean>>({});
+const testingServers = reactive<Record<string, boolean>>({});
+const testSummaries = reactive<Record<string, { total: number; reachable: number; failed: number } | undefined>>({});
 const togglingIds = reactive<Record<string, boolean>>({});
 const probeResults = reactive<Record<string, EndpointProbeResult | undefined>>(
   {},
@@ -70,6 +72,7 @@ const retireTarget = ref<{ server: Server; endpoint: Endpoint } | null>(null);
 const serverCards = computed(() =>
   (props.servers ?? []).map((server) => ({
     server,
+    testable: server.endpoints.filter((ep) => ep.state !== "retired"),
     redundancy: evaluateServerRedundancy(server, props.accounts),
     endpoints: server.endpoints.map((endpoint) => ({
       endpoint,
@@ -117,6 +120,7 @@ function formatEndpointError(
 
 function applyUpdatedEndpoint(updated: Endpoint | undefined) {
   if (!updated) return;
+  testSummaries[updated.server_id] = undefined;
   const current = queryClient.getQueryData<Server[]>(["servers"]);
   if (!current) return;
   queryClient.setQueryData<Server[]>(
@@ -135,7 +139,8 @@ function applyUpdatedEndpoint(updated: Endpoint | undefined) {
   );
 }
 
-async function probeEndpoint(endpoint: Endpoint) {
+async function probeEndpoint(endpoint: Endpoint, batch = false) {
+  if (!batch) testSummaries[endpoint.server_id] = undefined;
   if (probingIds[endpoint.id]) return;
   probingIds[endpoint.id] = true;
   probeErrors[endpoint.id] = undefined;
@@ -148,12 +153,40 @@ async function probeEndpoint(endpoint: Endpoint) {
     );
     probeResults[endpoint.id] = result;
     applyUpdatedEndpoint(result.endpoint);
-    await refreshAccounts();
+    if (!batch) await refreshAccounts();
+    return result.ok;
   } catch (e) {
     probeResults[endpoint.id] = undefined;
     probeErrors[endpoint.id] = (e as Error).message;
   } finally {
     probingIds[endpoint.id] = false;
+  }
+}
+
+async function testServer(server: Server, points: Endpoint[]) {
+  if (testingServers[server.id] || !points.length) return;
+  testingServers[server.id] = true;
+  testSummaries[server.id] = undefined;
+  const queue = [...points];
+  let reachable = 0;
+  const worker = async () => {
+    while (queue.length) {
+      const point = queue.shift();
+      if (point && await probeEndpoint(point, true)) reachable++;
+    }
+  };
+  try {
+    await Promise.all(Array.from({ length: Math.min(4, points.length) }, worker));
+    testSummaries[server.id] = {
+      total: points.length,
+      reachable,
+      failed: points.length - reachable,
+    };
+    await refreshAccounts();
+  } catch (e) {
+    actionError.value = (e as Error).message;
+  } finally {
+    testingServers[server.id] = false;
   }
 }
 
@@ -258,7 +291,7 @@ async function restoreEndpoint(endpoint: Endpoint) {
     </div>
 
     <article
-      v-for="{ server, redundancy, endpoints } in serverCards"
+      v-for="{ server, redundancy, endpoints, testable } in serverCards"
       :key="server.id"
       class="server-card"
     >
@@ -315,9 +348,24 @@ async function restoreEndpoint(endpoint: Endpoint) {
                 })
               }}
             </span>
+            <span v-if="testSummaries[server.id]" role="status" class="small muted" data-test-summary>
+              {{ t("settingsOverhaul.testSummary", testSummaries[server.id]!) }}
+            </span>
           </div>
         </div>
         <div class="server-card-actions">
+          <button
+            type="button"
+            class="btn btn-small"
+            data-test-server
+            :disabled="!testable.length || testingServers[server.id] || endpoints.some(({ endpoint }) => probingIds[endpoint.id] || togglingIds[endpoint.id])"
+            :title="t('settingsOverhaul.testServerHelp')"
+            @click="testServer(server, testable)"
+          >
+            <LoaderCircle v-if="testingServers[server.id]" :size="14" class="spin" />
+            <Activity v-else :size="14" />
+            {{ testingServers[server.id] ? t("settingsOverhaul.probingEndpoint") : t("settingsOverhaul.testServer") }}
+          </button>
           <button
             v-if="typeof server.time_ruleset_id === 'string'"
             type="button"
@@ -490,7 +538,7 @@ async function restoreEndpoint(endpoint: Endpoint) {
                 v-if="endpoint.state !== 'retired'"
                 type="button"
                 class="btn btn-small"
-                :disabled="Boolean(probingIds[endpoint.id])"
+                :disabled="testingServers[server.id] || probingIds[endpoint.id] || togglingIds[endpoint.id]"
                 @click="probeEndpoint(endpoint)"
               >
                 <LoaderCircle
@@ -519,7 +567,7 @@ async function restoreEndpoint(endpoint: Endpoint) {
                 v-if="endpoint.state !== 'retired'"
                 type="button"
                 class="btn btn-small"
-                :disabled="Boolean(togglingIds[endpoint.id])"
+                :disabled="testingServers[server.id] || probingIds[endpoint.id] || togglingIds[endpoint.id]"
                 @click="requestRetire(server, endpoint)"
               >
                 <LoaderCircle
@@ -539,7 +587,7 @@ async function restoreEndpoint(endpoint: Endpoint) {
                 v-else
                 type="button"
                 class="btn btn-small"
-                :disabled="Boolean(togglingIds[endpoint.id])"
+                :disabled="testingServers[server.id] || probingIds[endpoint.id] || togglingIds[endpoint.id]"
                 @click="restoreEndpoint(endpoint)"
               >
                 <LoaderCircle

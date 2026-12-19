@@ -88,8 +88,8 @@ func inferClockOffset(observation storage.ClockObservation, closeWall uint32) (i
 func refreshClockCalibration(tx *gorm.DB, server *storage.Server, now time.Time) error {
 	var observations []storage.ClockObservation
 	if err := tx.Table("trade_clock_observations AS o").Select("o.*").
-		Joins("JOIN accounts AS a ON a.id = o.account_id AND a.server_id = o.server_id AND a.config_version = o.config_version AND " + accountBoundEndpointSQL).
-		Joins("JOIN server_endpoints AS e ON e.id = o.endpoint_id AND e.state = 'reviewed'").
+		Joins("JOIN accounts AS a ON a.id = o.account_id AND a.server_id = o.server_id AND a.config_version = o.config_version").
+		Joins("JOIN server_endpoints AS e ON e.id = o.endpoint_id AND e.server_id = a.server_id AND e.risk_accepted_at_ms IS NOT NULL AND e.state = 'reviewed'").
 		Where("o.server_id = ? AND o.state = 'accepted' AND a.removed_at_ms IS NULL AND o.window_to_ms > ? AND o.window_to_ms <= ?",
 			server.ID, now.Add(-clockEvidenceLookback).UnixMilli(), now.UnixMilli()).
 		Order("o.window_to_ms DESC, o.id DESC").Limit(2048).Find(&observations).Error; err != nil {

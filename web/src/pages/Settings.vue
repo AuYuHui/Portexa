@@ -104,11 +104,7 @@ const existingServerIds = computed(() => (servers.value ?? []).map((s) => s.id))
 
 watch(accountOpen, (open) => {
   if (!open) {
-    wizard.value = applyPreselectServerForAccount(
-      wizard.value,
-      undefined,
-      undefined,
-    );
+    wizard.value = applyPreselectServerForAccount(wizard.value, undefined);
   }
 });
 
@@ -128,19 +124,14 @@ function newServer() {
 }
 
 function openNewAccount() {
-  wizard.value = applyPreselectServerForAccount(
-    wizard.value,
-    undefined,
-    undefined,
-  );
+  wizard.value = applyPreselectServerForAccount(wizard.value, undefined);
   accountOpen.value = true;
 }
 
-function connectAccountForServer(serverId: string, endpointId?: string) {
+function connectAccountForServer(serverId: string) {
   wizard.value = applyPreselectServerForAccount(
     wizard.value,
     serverId,
-    endpointId,
   );
   accountOpen.value = true;
 }
@@ -178,7 +169,7 @@ function onEndpointReviewed() {
     srv.endpoints.some((ep) => ep.id === reviewed.id),
   );
   if (owner) {
-    wizard.value = applyEndpointVerified(wizard.value, owner, reviewed.id);
+    wizard.value = applyEndpointVerified(wizard.value, owner);
     return;
   }
   const banner = wizard.value.banner;
@@ -195,7 +186,6 @@ function onEndpointReviewed() {
         time_zone_verified: false,
         time_ruleset_id: "",
       },
-      reviewed.id,
     );
   }
 }
@@ -326,10 +316,7 @@ onMounted(() => {
             class="btn btn-small btn-primary"
             data-wizard-banner-connect
             @click="
-              connectAccountForServer(
-                wizard.banner.serverId,
-                wizard.preselectedEndpointId,
-              )
+              connectAccountForServer(wizard.banner.serverId)
             "
           >
             {{ t("settingsOverhaul.wizardNextConnectAccount") }}
@@ -443,7 +430,6 @@ onMounted(() => {
     >
       <AccountForm
         :initial-server-id="wizard.preselectedServerId"
-        :initial-endpoint-id="wizard.preselectedEndpointId"
         @saved="onAccountSaved"
         @cancel="accountOpen = false"
       />

@@ -30,7 +30,6 @@ const platform = ref<Server["protocol"]>(props.server?.protocol ?? props.initial
 const query = ref(props.server?.server_name || "");
 const results = shallowRef<(DirectoryCandidate | DirectoryServerName)[]>([]);
 const selected = shallowRef<DirectoryCandidate>();
-const endpointIndices = ref<number[]>([]);
 const risk = ref(false);
 const loading = ref(false);
 const searched = ref(false);
@@ -41,17 +40,14 @@ const probeSummary = ref<{
   total: number;
   reachable: number;
   unreachable: number;
-  autoSelected: number;
 } | null>(null);
 const error = ref("");
-const selectableReachableIndices = computed(() => {
-  if (!selected.value) return [];
-  return selected.value.endpoints
-    .map((access, index) => ({ access, index, probe: probeResults.value[index] }))
-    .filter((item) => item.probe?.ok && !registered(item.access))
-    .sort((a, b) => (a.probe?.latency_ms ?? 0) - (b.probe?.latency_ms ?? 0))
-    .map((item) => item.index);
-});
+// A probe is a point-in-time observation. It never filters registration.
+const endpointIndices = computed(() =>
+  selected.value?.endpoints.flatMap((access, index) =>
+    registered(access) ? [] : [index],
+  ) ?? [],
+);
 const shown = computed(() =>
   props.server
     ? results.value.filter(
@@ -109,7 +105,7 @@ watch(
 
 function registered(access: DirectoryCandidate["endpoints"][number]) {
   return props.server?.endpoints.some(
-    (e) => e.state !== "retired" && e.ip_address === access.ip_address && e.port === access.port,
+    (e) => e.ip_address === access.ip_address && e.port === access.port,
   ) ?? false;
 }
 
@@ -122,14 +118,8 @@ function choose(candidate: DirectoryCandidate | DirectoryServerName) {
   probeResults.value = {};
   probeSummary.value = null;
   probing.value = false;
-  const first = candidate.endpoints.findIndex((access) => !registered(access));
-  endpointIndices.value = first < 0 ? [] : [first];
   risk.value = false;
   error.value = "";
-}
-
-function selectReachableEndpoints() {
-  endpointIndices.value = [...selectableReachableIndices.value];
 }
 
 async function probeCandidates() {
@@ -149,17 +139,10 @@ async function probeCandidates() {
       if (item.ok) reachable++;
     }
     probeResults.value = map;
-    const autoIndices = candidate.endpoints
-      .map((access, index) => ({ access, index, probe: map[index] }))
-      .filter((item) => item.probe?.ok && !registered(item.access))
-      .sort((a, b) => (a.probe?.latency_ms ?? 0) - (b.probe?.latency_ms ?? 0))
-      .map((item) => item.index);
-    endpointIndices.value = autoIndices;
     probeSummary.value = {
       total: res.results.length,
       reachable,
       unreachable: Math.max(0, res.results.length - reachable),
-      autoSelected: autoIndices.length,
     };
   } catch (e) {
     if (selected.value?.id === candidate.id) {
@@ -173,7 +156,7 @@ async function probeCandidates() {
 }
 
 async function submit() {
-  if (!selected.value || !endpointIndices.value.length || !risk.value || saving.value) return;
+  if (!selected.value || !endpointIndices.value.length || !risk.value || probing.value || saving.value) return;
   saving.value = true;
   error.value = "";
   try {
@@ -182,7 +165,7 @@ async function submit() {
       : "/servers/discovered";
     await api(path, "POST", {
       candidate_id: selected.value.id,
-      endpoint_indices: [...endpointIndices.value].sort((a, b) => a - b),
+      endpoint_indices: endpointIndices.value,
       accept_risk: risk.value,
     });
     await refreshAccounts();
@@ -321,20 +304,6 @@ async function submit() {
                   : t('settingsOverhaul.directoryProbeAll')
               }}
             </button>
-            <button
-              v-if="probeSummary && selectableReachableIndices.length > 0"
-              type="button"
-              class="btn directory-probe-btn"
-              data-directory-select-reachable
-              :disabled="probing || saving"
-              @click="selectReachableEndpoints"
-            >
-              {{
-                t('settingsOverhaul.directorySelectReachable', {
-                  count: selectableReachableIndices.length,
-                })
-              }}
-            </button>
           </div>
         </div>
         <p
@@ -351,22 +320,9 @@ async function submit() {
               unreachable: probeSummary.unreachable,
             })
           }}
-          <template v-if="probeSummary.autoSelected > 0">
-            {{
-              t('settingsOverhaul.directoryProbeAutoSelected', {
-                selected: probeSummary.autoSelected,
-              })
-            }}
-          </template>
-          <template v-else-if="probeSummary.reachable > 0">
-            {{ t('settingsOverhaul.directoryProbeAllReachableRegistered') }}
-          </template>
-          <template v-else>
-            {{ t('settingsOverhaul.directoryProbeNoneReachable') }}
-          </template>
         </p>
-        <label v-for="(access, index) in selected.endpoints" :key="index" class="checkbox-row">
-          <input v-model="endpointIndices" type="checkbox" :value="index" :disabled="saving || probing || registered(access)" />
+        <small>{{ t('directoryPicker.poolHelp', { count: endpointIndices.length }) }}</small>
+        <div v-for="(access, index) in selected.endpoints" :key="index" class="checkbox-row">
           <span class="directory-endpoint-row">
             <span>
               {{ t('directoryPicker.endpointOption', { number: index + 1, address: access.ip_address, port: access.port }) }}
@@ -393,7 +349,7 @@ async function submit() {
               </span>
             </span>
           </span>
-        </label>
+        </div>
       </div>
       <details class="directory-details">
         <summary>{{ t('directoryPicker.viewEndpointAndSource') }}</summary>
@@ -423,7 +379,7 @@ async function submit() {
         <button
           type="submit"
           class="btn btn-primary"
-          :disabled="!risk || !endpointIndices.length || saving"
+          :disabled="!risk || !endpointIndices.length || probing || saving"
         >
           <LoaderCircle v-if="saving" class="spin" :size="16" />
           {{

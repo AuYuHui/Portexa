@@ -34,8 +34,8 @@ func historicalTimeEntries(ctx context.Context, tx *gorm.DB, server storage.Serv
 		lookbackMS := clockEvidenceLookback.Milliseconds()
 		upperMS := to + lookbackMS
 		if err := tx.WithContext(ctx).Table("trade_clock_observations AS o").Select("o.*").
-			Joins("JOIN accounts AS a ON a.id=o.account_id AND a.server_id=o.server_id AND a.config_version=o.config_version AND " + accountBoundEndpointSQL).
-			Joins("JOIN server_endpoints AS e ON e.id=o.endpoint_id AND e.state='reviewed'").
+			Joins("JOIN accounts AS a ON a.id=o.account_id AND a.server_id=o.server_id AND a.config_version=o.config_version").
+			Joins("JOIN server_endpoints AS e ON e.id=o.endpoint_id AND e.server_id=a.server_id AND e.risk_accepted_at_ms IS NOT NULL AND e.state='reviewed'").
 			Where("o.server_id=? AND o.state='accepted' AND a.removed_at_ms IS NULL AND o.window_to_ms>? AND o.window_to_ms<=? AND o.checked_at_ms<?",
 				server.ID, from-lookbackMS, upperMS, upperMS).
 			Order("o.checked_at_ms,o.window_to_ms,o.id").Limit(50_001).Find(&observations).Error; err != nil {

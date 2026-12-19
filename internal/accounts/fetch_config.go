@@ -3,7 +3,6 @@ package accounts
 import (
 	"context"
 	"net"
-	"slices"
 	"strconv"
 
 	"gorm.io/gorm"
@@ -56,18 +55,6 @@ func (s *Service) targetConfig(tx *gorm.DB, account storage.Account, endpoint st
 		Login: uint32(account.Login), Password: password, PasswordType: mt4.InvestorPassword}}, nil
 }
 
-func (s *Service) fetchConfig(tx *gorm.DB, account storage.Account) (mt4.Config, error) {
-	endpoints, err := s.collectionEndpoints(tx, account)
-	if err != nil {
-		return mt4.Config{}, err
-	}
-	cfg, err := s.targetConfig(tx, account, endpoints[0])
-	if cfg.MT5 != nil {
-		return mt4.Config{}, ErrPaused
-	}
-	return cfg.MT4, err
-}
-
 // SwitchCollectionTarget verifies the live configuration again and records
 // the actual endpoint before issuing a fresh credential capability.
 func (s *Service) SwitchCollectionTarget(ctx context.Context, previous storage.Account, run any, runID, endpointID string) (CollectionTarget, error) {
@@ -77,8 +64,7 @@ func (s *Service) SwitchCollectionTarget(ctx context.Context, previous storage.A
 		if err := tx.First(&current, "id = ?", previous.ID).Error; err != nil {
 			return err
 		}
-		if !current.SyncEnabled || current.RemovedAtMS != nil || current.ConfigVersion != previous.ConfigVersion ||
-			(endpointID != current.PinnedEndpointID && !slices.Contains(backupIDs(current), endpointID)) {
+		if !current.SyncEnabled || current.RemovedAtMS != nil || current.ConfigVersion != previous.ConfigVersion || current.ServerID != previous.ServerID {
 			return storage.ErrConflict
 		}
 		endpoint, err := s.validEndpoint(tx, endpointID, current.ServerID)

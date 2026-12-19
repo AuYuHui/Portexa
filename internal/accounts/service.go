@@ -322,6 +322,13 @@ func (s *Service) CreateAccount(ctx context.Context, input AccountInput) (storag
 		return account, err
 	}
 	err := s.Store.Write(ctx, storage.High, func(tx *gorm.DB) error {
+		if account.PinnedEndpointID == "" {
+			points, err := s.collectionEndpoints(tx, account)
+			if err != nil {
+				return err
+			}
+			account.PinnedEndpointID = points[0].ID
+		}
 		if err := s.setBackupEndpoints(tx, &account, input.BackupEndpointIDs); err != nil {
 			return err
 		}

@@ -193,25 +193,9 @@ export function evaluateServerRedundancy(
       ? server.healthy_endpoints_count
       : computedHealthyCount;
 
-  const endpointById = new Map<string, Endpoint>();
-  for (const endpoint of server.endpoints) {
-    endpointById.set(endpoint.id, endpoint);
-  }
-
-  const singlePointAccounts: string[] = [];
-  for (const account of accounts ?? []) {
-    if (account.server_id !== server.id || !account.sync_enabled) continue;
-    const boundIds = Array.from(
-      new Set([account.endpoint_id, ...(account.backup_endpoint_ids ?? [])]),
-    ).filter(Boolean);
-    const healthyBoundCount = boundIds.filter((id) => {
-      const ep = endpointById.get(id);
-      return ep ? isEndpointHealthyUsable(ep, nowMs) : false;
-    }).length;
-    if (healthyBoundCount <= 1) {
-      singlePointAccounts.push(account.label || String(account.login));
-    }
-  }
+  const singlePointAccounts = healthyCount > 1 ? [] : (accounts ?? [])
+    .filter((account) => account.server_id === server.id && account.sync_enabled)
+    .map((account) => account.label || String(account.login));
 
   return {
     healthyCount,
@@ -230,16 +214,8 @@ export function endpointBoundCount(
   if (typeof endpoint.bound_accounts_count === "number") {
     return endpoint.bound_accounts_count;
   }
-  let count = 0;
-  for (const account of accounts ?? []) {
-    if (
-      account.endpoint_id === endpoint.id ||
-      account.backup_endpoint_ids?.includes(endpoint.id)
-    ) {
-      count += 1;
-    }
-  }
-  return count;
+  if (!isEndpointVerifiedActive(endpoint)) return 0;
+  return (accounts ?? []).filter((account) => account.server_id === endpoint.server_id).length;
 }
 
 export interface RetireImpact {

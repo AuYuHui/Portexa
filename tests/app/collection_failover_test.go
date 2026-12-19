@@ -56,6 +56,8 @@ func TestCollectionFailoverPublishesOneSnapshotAndPrefersLastSuccess(t *testing.
 				t.Fatal(err)
 			}
 
+			// New points join the same pool even if the legacy slots are full.
+			fourth := reviewedCollectionPoint(t, f, server.ID, 446)
 			var mu sync.Mutex
 			var calls []int
 			try := func(ctx context.Context, port int, password string) error {
@@ -69,12 +71,12 @@ func TestCollectionFailoverPublishesOneSnapshotAndPrefersLastSuccess(t *testing.
 				case 443:
 					<-ctx.Done()
 					return ctx.Err()
-				case 444:
+				case 444, 445:
 					if protocol == "mt4" {
 						return &mt4.Error{Code: mt4.ConnectionFailed, Operation: "initial"}
 					}
 					return errors.Join(mt5.ErrProtocol, mt5.ErrConnection)
-				case 445:
+				case 446:
 					return nil
 				default:
 					t.Error("unexpected endpoint")
@@ -105,18 +107,18 @@ func TestCollectionFailoverPublishesOneSnapshotAndPrefersLastSuccess(t *testing.
 			mu.Lock()
 			got := slices.Clone(calls)
 			mu.Unlock()
-			if !slices.Equal(got, []int{443, 444, 445, 445}) {
+			if !slices.Equal(got, []int{443, 444, 445, 446, 446}) {
 				t.Fatalf("unexpected endpoint attempts: %v", got)
 			}
 			var runs []storage.SyncRun
 			if err := f.Store.Read.Where("account_id = ?", account.ID).Find(&runs).Error; err != nil {
 				t.Fatal(err)
 			}
-			if len(runs) != 2 || runs[0].EndpointID != third.ID || runs[1].EndpointID != third.ID {
+			if len(runs) != 2 || runs[0].EndpointID != fourth.ID || runs[1].EndpointID != fourth.ID {
 				t.Fatalf("run provenance did not record the successful endpoint: %+v", runs)
 			}
 			view, err := f.Accounts.Detail(ctx, account.ID, "")
-			if err != nil || view.Account.LastCollectionRevision == nil || *view.Account.LastCollectionRevision != third.Revision ||
+			if err != nil || view.Account.LastCollectionRevision == nil || *view.Account.LastCollectionRevision != fourth.Revision ||
 				view.Account.EndpointID != primary.ID || !slices.Equal(view.Account.BackupEndpointIDs, backups) {
 				t.Fatalf("unexpected endpoint view: %v", err)
 			}
@@ -147,8 +149,13 @@ func TestCollectionBindingRejectsUnsafeChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.Accounts.SwitchCollectionTarget(ctx, job.Account, &storage.SyncRun{}, job.Run.ID, backup.ID); !errors.Is(err, storage.ErrConflict) {
-		t.Fatalf("credential issued to an unbound endpoint: %v", err)
+	for _, ep := range []storage.Endpoint{unbound, pending} {
+		if _, err := f.Accounts.SwitchCollectionTarget(ctx, job.Account, &storage.SyncRun{}, job.Run.ID, ep.ID); err == nil {
+			t.Fatal("credential issued to a different server or pending endpoint")
+		}
+	}
+	if _, err := f.Accounts.SwitchCollectionTarget(ctx, job.Account, &storage.SyncRun{}, job.Run.ID, backup.ID); err != nil {
+		t.Fatalf("newly approved point unavailable: %v", err)
 	}
 	ids := []string{backup.ID}
 	if err := f.Accounts.UpdateAccount(ctx, account.ID, accounts.AccountPatch{BackupEndpointIDs: &ids}); err != nil {
@@ -279,5 +286,44 @@ func TestMT5DailyRetainsRemainingBudgetForDeals(t *testing.T) {
 	})
 	if report.EndpointID != primary.ID {
 		t.Fatal("the completed daily report did not use the preferred endpoint")
+	}
+}
+
+func TestServerPoolChecksApprovalAtClaimAndSwitch(t *testing.T) {
+	f := testutil.New(t, false)
+	ctx := t.Context()
+	server, primary := f.Server(t, "Synthetic-Pool")
+	account, err := f.Accounts.CreateAccount(ctx, accounts.AccountInput{
+		ServerID: server.ID, Login: 9191, Label: "Synthetic", Password: testutil.InvestorPassword, SyncEnabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate := reviewedCollectionPoint(t, f, server.ID, 446)
+	pending, _, err := f.Accounts.NewEndpoint(ctx, server.ID, accounts.EndpointInput{
+		IPAddress: "203.0.113.9", Port: 447, KeepExisting: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Accounts.Review(ctx, pending.ID, accounts.ReviewInput{
+		EvidenceRef: "synthetic", EvidenceSHA256: strings.Repeat("ee", 32),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job, err := f.Accounts.Claim(ctx, account.ID)
+	if err != nil || job.Run.EndpointID != primary.ID || !slices.Equal(job.Backups, []string{candidate.ID}) {
+		t.Fatalf("unexpected eligible endpoints: %v", err)
+	}
+	if _, _, err := f.Accounts.RetireEndpoint(ctx, candidate.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{candidate.ID, pending.ID} {
+		if _, err := f.Accounts.PrepareCollectionTarget(ctx, job.Account, id); !errors.Is(err, accounts.ErrEndpoint) {
+			t.Fatalf("live request bypassed approval: %v", err)
+		}
+		if _, err := f.Accounts.SwitchCollectionTarget(ctx, job.Account, &storage.SyncRun{}, job.Run.ID, id); !errors.Is(err, accounts.ErrEndpoint) {
+			t.Fatalf("failover bypassed approval: %v", err)
+		}
 	}
 }

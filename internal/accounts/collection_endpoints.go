@@ -3,11 +3,9 @@ package accounts
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
-	"slices"
 	"strconv"
 
 	"gorm.io/gorm"
@@ -15,9 +13,8 @@ import (
 	"portexa/internal/vault"
 )
 
-const maxBackupEndpoints = 2
-
-const accountBoundEndpointSQL = "(o.endpoint_id = a.pinned_endpoint_id OR EXISTS (SELECT 1 FROM json_each(a.backup_endpoint_ids) WHERE value = o.endpoint_id))"
+// Only the legacy ordered preferences are limited by migration 020.
+const maxLegacyBackups = 2
 
 func backupIDs(account storage.Account) []string {
 	ids := []string{}
@@ -25,14 +22,6 @@ func backupIDs(account storage.Account) []string {
 	// exact stored value, so a changed list cannot grant credential access.
 	_ = json.Unmarshal([]byte(account.BackupEndpointIDs), &ids)
 	return ids
-}
-
-func accountEndpointIDs(account storage.Account) []string {
-	return append([]string{account.PinnedEndpointID}, backupIDs(account)...)
-}
-
-func accountHasEndpoint(account storage.Account, endpointID string) bool {
-	return endpointID != "" && slices.Contains(accountEndpointIDs(account), endpointID)
 }
 
 func credentialAAD(account storage.Account) []byte {
@@ -52,8 +41,8 @@ func collectionEndpointID(account storage.Account) string {
 }
 
 func (s *Service) setBackupEndpoints(tx *gorm.DB, account *storage.Account, ids []string) error {
-	if len(ids) > maxBackupEndpoints {
-		return &InputError{"最多可绑定两个备用采集点"}
+	if len(ids) > maxLegacyBackups {
+		return &InputError{"旧版配置最多可指定两个优先备用点"}
 	}
 	addresses := map[string]bool{}
 	for _, id := range append([]string{account.PinnedEndpointID}, ids...) {
@@ -84,32 +73,47 @@ func endpointAddress(endpoint storage.Endpoint) string {
 }
 
 func (s *Service) collectionEndpoints(tx *gorm.DB, account storage.Account) ([]storage.Endpoint, error) {
-	ids := append([]string{account.PinnedEndpointID}, backupIDs(account)...)
-	if i := slices.Index(ids, account.LastCollectionEndpointID); i > 0 {
-		last := ids[i]
-		copy(ids[1:i+1], ids[:i])
-		ids[0] = last
+	// The legacy primary and backup IDs remain authenticated by the vault.
+	// They only influence ordering. Membership follows live server approvals.
+	var rows []storage.Endpoint
+	if err := tx.Where("server_id = ? AND state = 'reviewed'", account.ServerID).Order("revision").Find(&rows).Error; err != nil {
+		return nil, err
 	}
-	var available []storage.Endpoint
-	var unavailable error = ErrEndpoint
-	for _, id := range ids {
-		endpoint, err := s.validEndpoint(tx, id, account.ServerID)
-		switch {
-		case err == nil:
-			available = append(available, endpoint)
-		case errors.Is(err, ErrEndpoint), errors.Is(err, ErrTarget), errors.Is(err, storage.ErrNotFound):
-			if id == account.PinnedEndpointID {
-				unavailable = ErrEndpoint
-				if errors.Is(err, ErrTarget) {
-					unavailable = err
-				}
-			}
-		default:
-			return nil, err
+	approved := make(map[string]storage.Endpoint, len(rows))
+	unavailable := ErrEndpoint
+	for _, ep := range rows {
+		if !ep.Approved() {
+			continue
+		}
+		if !s.AllowTarget(ep.IPAddress) {
+			unavailable = ErrTarget
+			continue
+		}
+		approved[ep.ID] = ep
+	}
+	if len(approved) == 0 {
+		return nil, unavailable
+	}
+	available := make([]storage.Endpoint, 0, len(approved))
+	seen := make(map[string]bool)
+	add := func(id string) {
+		ep, ok := approved[id]
+		if !ok {
+			return
+		}
+		address := endpointAddress(ep)
+		if !seen[address] {
+			seen[address] = true
+			available = append(available, ep)
 		}
 	}
-	if len(available) == 0 {
-		return nil, unavailable
+	add(account.LastCollectionEndpointID)
+	add(account.PinnedEndpointID)
+	for _, id := range backupIDs(account) {
+		add(id)
+	}
+	for _, ep := range rows {
+		add(ep.ID)
 	}
 	return available, nil
 }
@@ -141,8 +145,7 @@ func (s *Service) PrepareCollectionTarget(ctx context.Context, previous storage.
 		if err := tx.First(&current, "id = ?", previous.ID).Error; err != nil {
 			return err
 		}
-		if !current.SyncEnabled || current.RemovedAtMS != nil || current.ConfigVersion != previous.ConfigVersion ||
-			(endpointID != current.PinnedEndpointID && !slices.Contains(backupIDs(current), endpointID)) {
+		if !current.SyncEnabled || current.RemovedAtMS != nil || current.ConfigVersion != previous.ConfigVersion || current.ServerID != previous.ServerID {
 			return storage.ErrConflict
 		}
 		endpoint, err := s.validEndpoint(tx, endpointID, current.ServerID)

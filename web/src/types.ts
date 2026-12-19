@@ -180,6 +180,7 @@ export type EndpointHealthStatus =
   | "untested";
 
 export interface Endpoint {
+  server_id: string;
   id: string;
   revision: number;
   ip_address: string;

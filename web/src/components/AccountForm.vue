@@ -1,19 +1,18 @@
 <script setup lang="ts">
 import { localizeMessage } from "../i18n";
 import { useI18n } from "vue-i18n";
-import { computed, ref, watch } from "vue";
+import { computed, ref } from "vue";
 import { useQuery } from "@tanstack/vue-query";
 import { ShieldCheck, LoaderCircle } from "@lucide/vue";
 import type { Account, Server } from "../types";
 import { api } from "../api";
 import { refreshAccounts } from "../state";
-import { pickPreferredEndpointId } from "./settings/opsWizardHelpers";
+import { isEndpointVerifiedActive } from "./settings/settingsHelpers";
 
 const { t } = useI18n();
 const props = defineProps<{
   account?: Account;
   initialServerId?: string;
-  initialEndpointId?: string;
 }>();
 const emit = defineEmits<{ cancel: []; saved: [] }>();
 const { data: servers, error: loadError } = useQuery({
@@ -21,11 +20,6 @@ const { data: servers, error: loadError } = useQuery({
   queryFn: () => api<Server[]>("/servers"),
 });
 const serverID = ref(props.account?.server_id || props.initialServerId || "");
-const endpointID = ref(props.account?.endpoint_id || "");
-const backupEndpointIDs = ref([
-  props.account?.backup_endpoint_ids?.[0] ?? "",
-  props.account?.backup_endpoint_ids?.[1] ?? "",
-]);
 const label = ref(props.account?.label || "");
 const login = ref(props.account?.login?.toString() || "");
 const password = ref("");
@@ -56,42 +50,9 @@ const server = computed(() =>
   servers.value?.find((s) => s.id === serverID.value),
 );
 const isMT5 = computed(() => (server.value?.protocol ?? props.account?.protocol) === "mt5");
-const endpoints = computed(
-  () =>
-    server.value?.endpoints.filter(
-      (e) => e.state === "reviewed" && e.risk_accepted_at_ms !== null,
-    ) || [],
+const pointCount = computed(() =>
+  server.value?.endpoints.filter(isEndpointVerifiedActive).length ?? 0,
 );
-const configuredEndpointsValid = computed(() =>
-  [endpointID.value, ...backupEndpointIDs.value.filter(Boolean)].every((id) =>
-    endpoints.value.some((endpoint) => endpoint.id === id),
-  ),
-);
-function selectServer() {
-  endpointID.value = pickPreferredEndpointId(server.value);
-  backupEndpointIDs.value = ["", ""];
-}
-
-watch(
-  [() => props.initialServerId, () => props.initialEndpointId, servers],
-  ([nextServerId, nextEndpointId]) => {
-    if (props.account) return;
-    if (nextServerId && !serverID.value) {
-      serverID.value = nextServerId;
-    }
-    if (!serverID.value || !server.value) return;
-    const valid = endpoints.value.some((ep) => ep.id === endpointID.value);
-    if (!endpointID.value || !valid) {
-      endpointID.value = pickPreferredEndpointId(server.value, nextEndpointId);
-      backupEndpointIDs.value = ["", ""];
-    }
-  },
-  { immediate: true },
-);
-function normalizeBackups() {
-  const ids = backupEndpointIDs.value.filter((id) => id && id !== endpointID.value);
-  backupEndpointIDs.value = [ids[0] ?? "", ids[1] ?? ""];
-}
 async function submit() {
   error.value = "";
   const passwordLength = isMT5.value ? password.value.length : new TextEncoder().encode(password.value).length;
@@ -120,8 +81,6 @@ async function submit() {
     }
     const values = {
       label: label.value,
-      endpoint_id: endpointID.value,
-      backup_endpoint_ids: backupEndpointIDs.value.filter(Boolean),
       confirmed_currency: finalCurrency,
       confirm_unit: confirmed.value,
       sync_enabled: enabled.value,
@@ -180,7 +139,6 @@ async function submit() {
           :aria-label="t('accountForm.server')"
           required
           :disabled="!!account"
-          @change="selectServer"
         >
           <option disabled value="">{{ t('accountForm.selectARegisteredServer') }}</option>
           <option v-for="s in servers" :key="s.id" :value="s.id">
@@ -197,51 +155,9 @@ async function submit() {
           :placeholder="t('accountForm.tradingLoginNumber')"
       /></label>
     </div>
-    <label class="field"
-      >{{ t('accountForm.fixedEndpoint') }}<select v-model="endpointID" required :aria-label="t('accountForm.fixedEndpoint')" @change="normalizeBackups">
-        <option disabled value="">{{ t('accountForm.selectAVerifiedRevisionWithAcceptedRisk') }}</option>
-        <option
-          v-if="
-            account && !endpoints.some((e) => e.id === account?.endpoint_id)
-          "
-          disabled
-          :value="account.endpoint_id"
-        >
-          {{ t('accountForm.thePreviousEndpointIsRetiredRebindTheAccount') }}
-        </option>
-        <option v-for="e in endpoints" :key="e.id" :value="e.id">
-          {{ t('accountForm.revision') }} {{ e.revision }} · {{ e.ip_address }}:{{ e.port }}
-        </option></select
-      ><small
-        >{{ t('accountForm.onlyVerifiedRevisionsWithAcceptedRiskAreAllowed') }}</small
-      ></label
-    >
-    <div v-if="endpoints.length > 1 || backupEndpointIDs.some(Boolean)" class="field">
-      <div class="form-grid">
-        <label v-for="index in 2" :key="index" class="field">
-          {{ t('accountForm.backupEndpoint', { number: index }) }}
-          <select
-            v-model="backupEndpointIDs[index - 1]"
-            :aria-label="t('accountForm.backupEndpoint', { number: index })"
-            :disabled="index === 2 && !backupEndpointIDs[0]"
-            @change="normalizeBackups"
-          >
-            <option value="">{{ t('accountForm.noBackupEndpoint') }}</option>
-            <option
-              v-if="backupEndpointIDs[index - 1] && !endpoints.some((e) => e.id === backupEndpointIDs[index - 1])"
-              :value="backupEndpointIDs[index - 1]"
-              disabled
-            >{{ t('accountForm.thePreviousEndpointIsRetiredRebindTheAccount') }}</option>
-            <option
-              v-for="e in endpoints.filter((candidate) => candidate.id !== endpointID && candidate.id !== backupEndpointIDs[2 - index])"
-              :key="e.id"
-              :value="e.id"
-            >{{ t('accountForm.revision') }} {{ e.revision }} · {{ e.ip_address }}:{{ e.port }}</option>
-          </select>
-        </label>
-      </div>
-      <small>{{ t('accountForm.backupEndpointsHelp') }}</small>
-    </div>
+    <p v-if="server" class="small" :class="pointCount ? 'muted' : 'warning-text'">
+      {{ pointCount ? t('accountForm.autoPoints', { count: pointCount }) : t('settingsOverhaul.serverCardConnectDisabledHint') }}
+    </p>
     <label class="field"
       >{{ t('accountForm.investorPassword') }} {{ account ? t('accountForm.leaveBlankToKeepTheCurrentPassword') : ""
       }}<input
@@ -337,7 +253,7 @@ async function submit() {
         type="submit"
         class="btn btn-primary"
         :disabled="
-          busy || !configuredEndpointsValid
+          busy || (!pointCount && (!account || enabled))
         "
       >
         <LoaderCircle v-if="busy" class="spin" :size="16" />

@@ -140,7 +140,7 @@ func TestServerEndpointsHealthObservability(t *testing.T) {
 	if v1.HealthStatus != accounts.EndpointHealthUntested || v1.BoundAccountsCount != 2 {
 		t.Fatalf("unexpected ep1 initial view: %+v", v1)
 	}
-	if v2.BoundAccountsCount != 1 || v3.BoundAccountsCount != 1 || v4.BoundAccountsCount != 0 {
+	if v2.BoundAccountsCount != 2 || v3.BoundAccountsCount != 2 || v4.BoundAccountsCount != 0 {
 		t.Fatalf("unexpected bound counts: ep2=%d ep3=%d ep4=%d", v2.BoundAccountsCount, v3.BoundAccountsCount, v4.BoundAccountsCount)
 	}
 
@@ -442,18 +442,8 @@ func TestEndpointRetireRestoreAndLastEndpointProtection(t *testing.T) {
 	}
 	cookie, csrf := loginHTTP(t, s)
 
-	// Active account relies solely on ep1 -> retiring ep1 must be rejected with 409.
+	// The second reviewed point protects this account without a manual binding.
 	w := request(s, "POST", "/api/endpoints/"+ep1.ID+"/retire", "", cookie, csrf, "https://portexa.test")
-	if w.Code != 409 {
-		t.Fatalf("expected 409 when retiring last active endpoint, got %d %s", w.Code, w.Body.String())
-	}
-
-	// Bind ep2 as backup -> now retiring ep1 is allowed and cancels affected active account.
-	backups := []string{ep2.ID}
-	if err := f.Accounts.UpdateAccount(ctx, acc.ID, accounts.AccountPatch{BackupEndpointIDs: &backups}); err != nil {
-		t.Fatal(err)
-	}
-	w = request(s, "POST", "/api/endpoints/"+ep1.ID+"/retire", "", cookie, csrf, "https://portexa.test")
 	if w.Code != 200 {
 		t.Fatalf("retire ep1 with backup failed: %d %s", w.Code, w.Body.String())
 	}

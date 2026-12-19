@@ -58,6 +58,12 @@ func run() error {
 		return err
 	}
 	service := accounts.New(store, key, func(ip string) bool { return ip == "203.0.113.9" || ip == "203.0.113.10" })
+	service.Prober = func(_ context.Context, target accounts.EndpointProbeTarget) accounts.EndpointProbeOutcome {
+		if target.IPAddress == "203.0.113.10" {
+			return accounts.EndpointProbeOutcome{LatencyMS: 12, ErrorCode: "conn_refused"}
+		}
+		return accounts.EndpointProbeOutcome{OK: true, LatencyMS: 7}
+	}
 	authService := auth.New(store, auth.Options{})
 	if err = authService.Initialize(ctx, testutil.Password); err != nil {
 		return err

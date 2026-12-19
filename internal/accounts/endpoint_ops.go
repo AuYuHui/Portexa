@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"slices"
 	"strconv"
 	"sync"
 	"syscall"
@@ -24,7 +23,7 @@ const (
 
 // ErrLastEndpoint is returned when retiring an endpoint would leave an active
 // account with zero usable approved endpoints.
-var ErrLastEndpoint = errors.New("该接入点是活跃账户的最后一个可用采集点，请先为相关账户绑定其他已核验接入点或暂停采集后再停用")
+var ErrLastEndpoint = errors.New("该接入点是活跃账户的最后一个可用采集点，请先核验同一服务器的其他接入点或暂停采集后再停用")
 
 // EndpointProbeTarget describes one registered server endpoint for read-only reachability probing.
 // It deliberately contains no account login, password, or credential material.
@@ -258,9 +257,12 @@ func (s *Service) RetireEndpoint(ctx context.Context, endpointID string) (Endpoi
 		if err := tx.Where("server_id = ?", endpoint.ServerID).Find(&endpoints).Error; err != nil {
 			return err
 		}
-		byID := make(map[string]storage.Endpoint, len(endpoints))
+		hasAlternative := false
 		for _, ep := range endpoints {
-			byID[ep.ID] = ep
+			if ep.ID != endpoint.ID && ep.Approved() && s.AllowTarget(ep.IPAddress) {
+				hasAlternative = true
+				break
+			}
 		}
 		var accs []storage.Account
 		if err := tx.Where("server_id = ? AND removed_at_ms IS NULL", endpoint.ServerID).Find(&accs).Error; err != nil {
@@ -268,27 +270,8 @@ func (s *Service) RetireEndpoint(ctx context.Context, endpointID string) (Endpoi
 		}
 		var clearLastIDs []string
 		for _, acc := range accs {
-			bound := append([]string{acc.PinnedEndpointID}, backupIDs(acc)...)
-			if !slices.Contains(bound, endpoint.ID) {
-				continue
-			}
-			if acc.SyncEnabled {
-				usableOthers := 0
-				seen := make(map[string]struct{}, len(bound))
-				for _, id := range bound {
-					if id == endpoint.ID {
-						continue
-					}
-					if _, dup := seen[id]; dup {
-						continue
-					}
-					seen[id] = struct{}{}
-					other, ok := byID[id]
-					if ok && other.Approved() && s.AllowTarget(other.IPAddress) {
-						usableOthers++
-					}
-				}
-				if usableOthers == 0 {
+			if acc.SyncEnabled && endpoint.Approved() {
+				if !hasAlternative {
 					return ErrLastEndpoint
 				}
 				affected = append(affected, acc.ID)

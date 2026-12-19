@@ -179,28 +179,17 @@ func (s *defaultEndpointHealthStore) ResetEndpointHealth(endpointID string) {
 }
 
 func boundEndpointAccountCounts(tx *gorm.DB) (map[string]int, error) {
-	var list []storage.Account
-	if err := tx.Select("id, pinned_endpoint_id, backup_endpoint_ids").
-		Where("removed_at_ms IS NULL").Find(&list).Error; err != nil {
+	var rows []struct {
+		ServerID string
+		Total    int
+	}
+	if err := tx.Model(&storage.Account{}).Select("server_id, COUNT(*) AS total").
+		Where("removed_at_ms IS NULL").Group("server_id").Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	counts := make(map[string]int)
-	for _, acc := range list {
-		seen := make(map[string]struct{}, 3)
-		if acc.PinnedEndpointID != "" {
-			seen[acc.PinnedEndpointID] = struct{}{}
-			counts[acc.PinnedEndpointID]++
-		}
-		for _, id := range backupIDs(acc) {
-			if id == "" {
-				continue
-			}
-			if _, ok := seen[id]; ok {
-				continue
-			}
-			seen[id] = struct{}{}
-			counts[id]++
-		}
+	for _, row := range rows {
+		counts[row.ServerID] = row.Total
 	}
 	return counts, nil
 }
@@ -366,9 +355,11 @@ func buildEndpointViews(
 
 	for _, ep := range endpoints {
 		view := EndpointView{
-			Endpoint:           ep,
-			HealthStatus:       EndpointHealthUntested,
-			BoundAccountsCount: boundCounts[ep.ID],
+			Endpoint:     ep,
+			HealthStatus: EndpointHealthUntested,
+		}
+		if ep.Approved() {
+			view.BoundAccountsCount = boundCounts[ep.ServerID]
 		}
 		db := dbStats[ep.ID]
 		rt, hasRT := runtimeSnapshots[ep.ID]

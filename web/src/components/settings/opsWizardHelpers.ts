@@ -1,7 +1,6 @@
 import type { Endpoint, Server, SystemStatus } from "../../types";
 import {
   isEndpointVerifiedActive,
-  resolveEndpointHealthStatus,
 } from "./settingsHelpers";
 
 export const OPS_WAL_WARNING_BYTES = 64 * 1024 * 1024;
@@ -97,14 +96,12 @@ export interface ServerRegistrationResult {
 export interface OpsWizardState {
   banner: ServerRegistrationResult | null;
   preselectedServerId?: string;
-  preselectedEndpointId?: string;
 }
 
 export function createInitialWizardState(): OpsWizardState {
   return {
     banner: null,
     preselectedServerId: undefined,
-    preselectedEndpointId: undefined,
   };
 }
 
@@ -149,46 +146,6 @@ export function buildServerRegistrationResult(
   };
 }
 
-export function pickPreferredEndpointId(
-  server: Server | undefined,
-  preferredEndpointId?: string,
-  nowMs = Date.now(),
-): string {
-  if (!server) return "";
-  const verified = server.endpoints.filter(isEndpointVerifiedActive);
-  if (!verified.length) return "";
-  if (
-    preferredEndpointId &&
-    verified.some((endpoint) => endpoint.id === preferredEndpointId)
-  ) {
-    return preferredEndpointId;
-  }
-  const rank = (endpoint: Endpoint): number => {
-    switch (resolveEndpointHealthStatus(endpoint, nowMs)) {
-      case "healthy":
-        return 0;
-      case "untested":
-        return 1;
-      case "degraded":
-        return 2;
-      case "circuit_open":
-        return 3;
-      default:
-        return 4;
-    }
-  };
-  let best = verified[0];
-  let bestRank = rank(best);
-  for (let i = 1; i < verified.length; i += 1) {
-    const candidateRank = rank(verified[i]);
-    if (candidateRank < bestRank) {
-      best = verified[i];
-      bestRank = candidateRank;
-    }
-  }
-  return best.id;
-}
-
 export function applyServerRegistered(
   _state: OpsWizardState,
   result: ServerRegistrationResult,
@@ -196,14 +153,12 @@ export function applyServerRegistered(
   return {
     banner: result,
     preselectedServerId: result.hasVerifiedEndpoint ? result.serverId : undefined,
-    preselectedEndpointId: undefined,
   };
 }
 
 export function applyEndpointVerified(
   _state: OpsWizardState,
   server: Server,
-  endpointId?: string,
 ): OpsWizardState {
   return {
     banner: {
@@ -215,19 +170,16 @@ export function applyEndpointVerified(
       hasVerifiedEndpoint: true,
     },
     preselectedServerId: server.id,
-    preselectedEndpointId: endpointId,
   };
 }
 
 export function applyPreselectServerForAccount(
   state: OpsWizardState,
   serverId: string | undefined,
-  endpointId?: string,
 ): OpsWizardState {
   return {
     ...state,
     preselectedServerId: serverId,
-    preselectedEndpointId: endpointId,
   };
 }
 
@@ -240,7 +192,6 @@ export function applyAccountConnected(
   return {
     banner: clearBanner ? null : state.banner,
     preselectedServerId: undefined,
-    preselectedEndpointId: undefined,
   };
 }
 

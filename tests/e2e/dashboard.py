@@ -51,9 +51,9 @@ def main():
         dialog.get_by_label("准确的 MT4 服务器名称").fill("Synthetic-UI")
         dialog.get_by_label("固定 IP 地址").fill("203.0.113.9")
         dialog.get_by_role("button", name="登记服务器，继续核验").click()
+        dialog.get_by_role("button", name="完成并返回列表").click()
         expect(dialog).not_to_be_visible()
         server = page.locator(".server-card").filter(has=page.get_by_role("heading", name="Synthetic-UI", exact=True))
-        server.locator(".server-endpoints > summary").click()
         server.get_by_role("button", name="核验接入点").click()
         dialog = page.get_by_role("dialog")
         dialog.get_by_label("独立核验依据").fill("synthetic-browser-evidence")
@@ -64,7 +64,7 @@ def main():
         expect(dialog).not_to_be_visible()
         expect(server.get_by_text("已核验", exact=True)).to_be_visible()
 
-        page.get_by_role("button", name="接入账户", exact=True).click()
+        server.locator("[data-server-connect-account]").click()
         dialog = page.get_by_role("dialog")
         dialog.get_by_label("账户名称", exact=True).fill("浏览器合成账户")
         dialog.get_by_label("服务器", exact=True).select_option(label="Synthetic UI Broker / Synthetic-UI")
@@ -108,8 +108,8 @@ def main():
         dialog.get_by_label("固定 IP 地址").fill("203.0.113.10")
         dialog.get_by_role("checkbox", name=re.compile("替换该服务器的全部现有采集点")).check()
         dialog.get_by_role("button", name="替换采集点并暂停账户").click()
+        dialog.get_by_role("button", name="完成并返回列表").click()
         expect(dialog).not_to_be_visible()
-        server.locator(".server-endpoints > summary").click()
         server.get_by_role("button", name="核验接入点").click()
         dialog = page.get_by_role("dialog")
         dialog.get_by_label("独立核验依据").fill("synthetic-revision-2")
@@ -123,7 +123,7 @@ def main():
         expect(page.get_by_role("button", name="恢复采集")).to_be_visible()
         page.get_by_role("button", name="账户配置").click()
         dialog = page.get_by_role("dialog")
-        dialog.get_by_label("主采集点").select_option(label="修订 2 · 203.0.113.10:443")
+        expect(dialog.get_by_label("主采集点")).to_have_count(0)
         dialog.get_by_role("checkbox", name="启用自动快照采集").check()
         dialog.get_by_role("button", name="保存账户配置").click()
         expect(dialog).not_to_be_visible()
@@ -157,7 +157,7 @@ def main():
         page.get_by_role("button", name="退出登录", exact=True).click()
         expect(page.get_by_role("heading", name="进入你的工作台")).to_be_visible()
         assert not errors, errors
-        print("PASS: login, endpoint review/revision, account onboarding/edit/rebind, snapshots, pause/resume, filters, mobile, password revocation, logout; no browser errors")
+        print("PASS: login, endpoint review/revision, account onboarding/edit/automatic endpoint replacement, snapshots, pause/resume, filters, mobile, password revocation, logout; no browser errors")
         browser.close()
 
 
